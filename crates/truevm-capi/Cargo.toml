@@ -2,6 +2,7 @@
 name = "truevm-capi"
 version = "0.0.1"
 edition = "2021"
+license.workspace = true
 
 # Builds libtvm.a and libtvm.so.
 [lib]

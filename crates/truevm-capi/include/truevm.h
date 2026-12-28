@@ -8,6 +8,9 @@
  *  - Every _free function accepts NULL.
  *  - Different instances are independent. One instance must not be used from
  *    two threads at once; tvm_call reports TVM_E_BUSY if that happens.
+ *
+ * License: AGPL-3.0-or-later with the TrueVM embedding exception. Changes to
+ * TrueVM stay open; the program you link it into is yours.
  */
 #ifndef TRUEVM_H
 #define TRUEVM_H
