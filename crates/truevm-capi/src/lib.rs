@@ -252,6 +252,7 @@ pub unsafe extern "C" fn tvm_call(
                 Trap::Host(_) => TRAP_HOST,
                 Trap::NoSuchFunction(_) => E_NO_FUNCTION,
                 Trap::WrongArgCount { .. } => E_ARG_COUNT,
+                Trap::NeedsArray(_) => E_ARGUMENT,
             };
             (status, t.to_string())
         })

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 const SOURCES: &[&str] = &[
     include_str!("../../../examples/contracts.tl"),
     include_str!("../../../examples/mod.tl"),
+    include_str!("../../../examples/arrays.tl"),
     include_str!("../../../bench/bench.tl"),
     include_str!("../../../apps/truelab/lab/scripts/ball.tl"),
     include_str!("../../../apps/truelab/lab/scripts/life.tl"),
@@ -89,7 +90,15 @@ fn hostile_source_cannot_stall_the_host() {
         "(fn:f int32:a int32:b int32:c (let (int32:x a int32:y b int32:z c) {ifs} x))"
     );
     let chain: String = (0..1500).map(|i| format!("(fn:f{i} (f{}))", i + 1)).collect();
-    for src in [hard.clone(), chain + "(fn:f1500 1)"] {
+    // Each function passes its array on, so all of them change it in the end.
+    let ring: String = (0..1500)
+        .map(|i| format!("(fn:f{i} int8[1]:a (f{} a) (f{} a))", (i + 1) % 1500, (i + 7) % 1500))
+        .collect();
+    let ring = ring + "(fn:set-it int8[1]:a (set (at a 0) 1) (f0 a))";
+    let mut nested = "(g a)".to_string();
+    (0..90).for_each(|_| nested = format!("(+ (g a) {nested})"));
+    let nested = format!("(fn:g int8[1]:a (wrap:int1 (at a 0))) (fn:f int8[1]:a {})", nested.repeat(150));
+    for src in [hard.clone(), chain + "(fn:f1500 1)", ring, nested] {
         let start = Instant::now();
         truelisp::compile(&src).unwrap();
         assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());

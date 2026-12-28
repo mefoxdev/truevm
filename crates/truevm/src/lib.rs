@@ -9,6 +9,6 @@ mod bytecode;
 mod interp;
 mod verify;
 
-pub use bytecode::{Code, DecodeError, Func, Module, Op, Sig, Type};
+pub use bytecode::{ArrayRef, Code, DecodeError, Elem, Func, Module, Op, Sig, Type};
 pub use interp::{Host, Instance, Limits, LinkError, Trap};
 pub use verify::{verify, VerifyError};

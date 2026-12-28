@@ -70,13 +70,15 @@ func TestErrors(t *testing.T) {
 	_, err = m.New(Host{"int:x": nil}, Limits{})
 	wantKind(t, err, BadArgument, "needs a size")
 
-	vm := instance(t, "(fn:f int8:a (requires (> a 0)) a) (fn:spin (while true 1))", nil, Limits{Fuel: 1000})
+	vm := instance(t, "(fn:f int8:a (requires (> a 0)) a) (fn:spin (while true 1)) (fn:first int8[2]:xs (at xs 0))", nil, Limits{Fuel: 1000})
 	_, err = vm.Call("f", 0)
 	wantKind(t, err, RequiresBroken, "requires of f")
 	_, err = vm.Call("f", 1000)
 	wantKind(t, err, OutOfRange, "1000")
 	_, err = vm.Call("f")
 	wantKind(t, err, WrongCount, "expected 1")
+	_, err = vm.Call("first", 0)
+	wantKind(t, err, BadArgument, "takes an array")
 	_, err = vm.Call("spin")
 	wantKind(t, err, OutOfFuel, "fuel")
 	if vm.FuelUsed() != 1000 {

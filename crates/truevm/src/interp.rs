@@ -1,4 +1,4 @@
-use crate::bytecode::{Code, Module, Op, Sig, Type};
+use crate::bytecode::{ArrayRef, Code, Module, Op, Sig, Type};
 use crate::verify::{verify, VerifyError};
 use std::fmt;
 
@@ -7,12 +7,15 @@ pub enum Trap {
     OutOfFuel,
     StackOverflow,
     DivideByZero,
-    /// A `check` failed, or a value crossing the host boundary broke its type.
+    /// A `check` failed, a value crossing the host boundary broke its type, or
+    /// bytecode from another compiler used an index outside an array.
     OutOfRange { value: i64 },
     /// The host called a function without meeting its `requires`.
     Requires(String),
     NoSuchFunction(String),
     WrongArgCount { expected: usize, got: usize },
+    /// The host called a function that takes an array.
+    NeedsArray(String),
     Host(String),
 }
 
@@ -27,6 +30,9 @@ impl fmt::Display for Trap {
             Trap::NoSuchFunction(n) => write!(f, "no function named {n}"),
             Trap::WrongArgCount { expected, got } => {
                 write!(f, "expected {expected} arguments, got {got}")
+            }
+            Trap::NeedsArray(n) => {
+                write!(f, "{n} takes an array, so only the script itself can call it")
             }
             Trap::Host(m) => write!(f, "host error: {m}"),
         }
@@ -130,7 +136,9 @@ impl Instance {
             }
             hosts.push(f);
         }
-        Ok(Instance { module, hosts, limits, stack: vec![0; limits.stack], fuel_left: limits.fuel })
+        // References to arrays have 32 bits for a slot.
+        let slots = limits.stack.min(u32::MAX as usize);
+        Ok(Instance { module, hosts, limits, stack: vec![0; slots], fuel_left: limits.fuel })
     }
 
     pub fn module(&self) -> &Module {
@@ -152,6 +160,9 @@ impl Instance {
             .position(|f| f.sig.name == name)
             .ok_or_else(|| Trap::NoSuchFunction(name.into()))?;
         let f = &self.module.funcs[id];
+        if f.sig.params.iter().any(|t| matches!(t, Type::Array { .. })) {
+            return Err(Trap::NeedsArray(name.into()));
+        }
         if args.len() != f.sig.params.len() {
             return Err(Trap::WrongArgCount { expected: f.sig.params.len(), got: args.len() });
         }
@@ -322,6 +333,31 @@ impl Instance {
                     stack[fp] = v;
                     (code, pc, fp) = caller;
                 }
+                Code::Array => {
+                    r!(op.a) = ArrayRef(m.consts[op.c as usize]).at(fp + op.b as usize).0
+                }
+                Code::Fill => {
+                    let (array, value) = (ArrayRef(r!(op.a)), r!(op.b));
+                    burn!(array.slots());
+                    match array.all(stack) {
+                        Some(slots) => slots.fill(array.pattern(value)),
+                        None => tri!(Err(Trap::OutOfRange { value: array.len() })),
+                    }
+                }
+                Code::Load => {
+                    let i = r!(op.c);
+                    r!(op.a) = match ArrayRef(r!(op.b)).load(stack, i) {
+                        Some(v) => v,
+                        None => tri!(Err(Trap::OutOfRange { value: i })),
+                    };
+                }
+                Code::Store => {
+                    let (i, v) = (r!(op.b), r!(op.c));
+                    if ArrayRef(r!(op.a)).store(stack, i, v).is_none() {
+                        tri!(Err(Trap::OutOfRange { value: i }));
+                    }
+                }
+                Code::Len => r!(op.a) = ArrayRef(r!(op.b)).len(),
             }
         }
     }

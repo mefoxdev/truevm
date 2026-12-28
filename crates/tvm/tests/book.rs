@@ -222,7 +222,7 @@ fn error_messages_are_current() {
 /// Modules survive a round trip, so the book's `build` and `run` agree.
 #[test]
 fn examples_run_from_bytecode() {
-    for f in ["add", "mod", "contracts"] {
+    for f in ["add", "mod", "contracts", "arrays"] {
         let src = fs::read_to_string(format!("{ROOT}/examples/{f}.tl")).unwrap();
         let m = truelisp::compile(&src).unwrap();
         assert_eq!(Module::decode(&m.encode()).unwrap(), m);

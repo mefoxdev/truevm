@@ -175,6 +175,7 @@ fn host_access_is_explicit_and_typed() {
 fn corrupted_bytecode_is_contained() {
     let sources = [
         include_str!("../../../examples/mod.tl"),
+        include_str!("../../../examples/arrays.tl"),
         include_str!("../../../examples/contracts.tl"),
         include_str!("../../../bench/bench.tl"),
     ];

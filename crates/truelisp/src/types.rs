@@ -1,5 +1,5 @@
 use std::fmt;
-use truevm::Type;
+use truevm::{Elem, Type};
 
 pub const MIN: i128 = i64::MIN as i128;
 pub const MAX: i128 = i64::MAX as i128;
@@ -103,9 +103,14 @@ pub enum Ty {
     Nil,
     Bool,
     Int(Range),
+    /// `len` is None when it is not known until the program runs.
+    Array { of: Elem, len: Option<u32> },
 }
 
 impl Ty {
+    pub fn is_array(self) -> bool {
+        matches!(self, Ty::Array { .. })
+    }
     pub fn within(self, o: Ty) -> bool {
         match (self, o) {
             (Ty::Never, _) => true,
@@ -125,6 +130,7 @@ impl Ty {
             Ty::Never | Ty::Nil => Type::Nil,
             Ty::Bool => Type::Bool,
             Ty::Int(r) => Type::Int { lo: r.lo as i64, hi: r.hi as i64 },
+            Ty::Array { of, len } => Type::Array { of, len },
         }
     }
 
@@ -133,6 +139,7 @@ impl Ty {
             Type::Nil => Ty::Nil,
             Type::Bool => Ty::Bool,
             Type::Int { lo, hi } => Ty::Int(Range::new(lo as i128, hi as i128)),
+            Type::Array { of, len } => Ty::Array { of, len },
         }
     }
 

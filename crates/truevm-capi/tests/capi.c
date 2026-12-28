@@ -94,6 +94,16 @@ int main(void) {
 
     /* Compile errors, including text that is not a C string. */
     TvmModule *none = NULL;
+    TvmModule *arrays = compile("(fn:first int8[2]:xs (at xs 0))");
+    sig = tvm_module_export(arrays, 0);
+    assert(strcmp(sig, "int8:first int8[2]") == 0);
+    tvm_string_free(sig);
+    TvmInstance *with_array;
+    assert(tvm_instance_new(arrays, NULL, NULL, &with_array, NULL) == TVM_OK);
+    a = 0;
+    expect(tvm_call(with_array, "first", &a, 1, &out, &err), TVM_E_ARGUMENT, err, "takes an array");
+    tvm_instance_free(with_array);
+    tvm_module_free(arrays);
     expect(tvm_compile("(+ 1 x)", 7, &none, &err), TVM_E_COMPILE, err, "1:6: unknown name x");
     expect(tvm_compile("\0", 1, &none, &err), TVM_E_COMPILE, err, "unknown name");
     expect(tvm_compile("\xff", 1, &none, &err), TVM_E_ARGUMENT, err, "UTF-8");

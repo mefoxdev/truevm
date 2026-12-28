@@ -1,4 +1,4 @@
-use crate::bytecode::{Code, Module, Type};
+use crate::bytecode::{ArrayRef, Code, Elem, Module, Type, NO_HOST_ARRAYS};
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,17 +16,28 @@ impl fmt::Display for VerifyError {
 
 /// Checks that running the module cannot index out of bounds or loop without
 /// paying fuel. Only `Back` and `ForLoop` may jump backwards; both charge fuel.
+/// Array indexes are not known here, so the VM checks them on every access.
 pub fn verify(m: &Module) -> Result<(), VerifyError> {
     let top = |msg| VerifyError { func: "<module>".into(), pc: 0, msg };
     if m.ranges.iter().any(|(lo, hi)| lo > hi) {
         return Err(top("empty range"));
     }
+    let array = |t: &Type| matches!(t, Type::Array { .. });
     for s in m.hosts.iter().chain(m.funcs.iter().map(|f| &f.sig)) {
         for t in s.params.iter().chain([&s.ret]) {
-            if matches!(t, Type::Int { lo, hi } if lo > hi) {
-                return Err(top("empty integer type"));
+            if let Type::Int { lo, hi } | Type::Array { of: Elem::Int { lo, hi }, .. } = t {
+                if lo > hi {
+                    return Err(top("empty integer type"));
+                }
             }
         }
+        // An array lives in the frame that made it.
+        if array(&s.ret) {
+            return Err(top("a function cannot return an array"));
+        }
+    }
+    if m.hosts.iter().flat_map(|s| &s.params).any(array) {
+        return Err(top(NO_HOST_ARRAYS));
     }
     for f in &m.funcs {
         let len = f.code.len();
@@ -84,6 +95,22 @@ pub fn verify(m: &Module) -> Result<(), VerifyError> {
                 Call => m.funcs.get(op.a as usize).is_some_and(|g| window(&g.sig)),
                 Host => m.hosts.get(op.a as usize).is_some_and(window),
                 Ret => reg(op.a),
+                // a = dst, b = first slot of the elements, c = constant index
+                // of the layout
+                Array => {
+                    let layout = m.consts.get(op.c as usize).map(|&c| ArrayRef(c));
+                    reg(op.a) && layout.is_some_and(|l| {
+                        l.is_layout() && op.b as usize + l.slots() <= f.nregs as usize
+                    })
+                }
+                // a = array, b = value of every element
+                Fill => reg(op.a) && reg(op.b),
+                // a = dst, b = array, c = index
+                Load => reg(op.a) && reg(op.b) && reg(op.c),
+                // a = array, b = index, c = value
+                Store => reg(op.a) && reg(op.b) && reg(op.c),
+                // a = dst, b = array
+                Len => reg(op.a) && reg(op.b),
             };
             if !ok {
                 return bad(pc, "invalid operand");

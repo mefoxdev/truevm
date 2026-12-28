@@ -19,3 +19,14 @@
             (set d (check:int[2..16777215] (+ d 1)))))
         (if prime (set count (check:uint24 (+ count 1))))))
     count))
+
+(fn:sieve int[2..1000000]:n
+  (let (bool[1000000]:composite false  uint24:count 0)
+    (for i 2 n
+      (if (not (at composite i))
+        (let (uint40:j (* i i))
+          (set count (check:uint24 (+ count 1)))
+          (while (< j n)
+            (set (at composite j) true)
+            (set j (+ j i))))))
+    count))

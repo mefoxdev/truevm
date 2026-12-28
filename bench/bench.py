@@ -28,4 +28,17 @@ def primes(n):
     return count
 
 
+def sieve(n):
+    composite = bytearray(n)
+    count = 0
+    for i in range(2, n):
+        if not composite[i]:
+            count += 1
+            j = i * i
+            while j < n:
+                composite[j] = 1
+                j += i
+    return count
+
+
 print(globals()[sys.argv[1]](int(sys.argv[2])))

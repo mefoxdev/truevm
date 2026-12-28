@@ -16,7 +16,7 @@ macro_rules! codes {
 // Operand meaning is documented (and enforced) in verify.rs.
 codes!(
     LdI, LdK, Mov, Add, Sub, Mul, Div, Rem, AddI, Lt, Le, Eq, Ne, Jmp, Jz, Jnz, JLt, JLe, JEq,
-    JNe, Back, ForLoop, WrapS, WrapU, Clamp, Check, Call, Host, Ret,
+    JNe, Back, ForLoop, WrapS, WrapU, Clamp, Check, Call, Host, Ret, Array, Fill, Load, Store, Len,
 );
 
 /// One instruction, 8 bytes.
@@ -46,6 +46,115 @@ pub enum Type {
     Nil,
     Bool,
     Int { lo: i64, hi: i64 },
+    /// `len` is None when any length will do.
+    Array { of: Elem, len: Option<u32> },
+}
+
+/// What an array can hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Elem {
+    Bool,
+    Int { lo: i64, hi: i64 },
+}
+
+impl From<Elem> for Type {
+    fn from(e: Elem) -> Type {
+        match e {
+            Elem::Bool => Type::Bool,
+            Elem::Int { lo, hi } => Type::Int { lo, hi },
+        }
+    }
+}
+
+/// An array as a register sees it. Elements are packed into 8-byte slots of the
+/// register stack, 1, 2, 4, .. or 64 bits each, and never cross a slot.
+///
+/// The register holds: bits 0..24 length, 24..27 log2 of the element's size in
+/// bits, 27 set for signed elements, 32..64 the first slot. A constant with zero
+/// in place of the slot describes an array yet to be made. Registers are not
+/// trusted, so every access checks both the length and the stack.
+#[derive(Clone, Copy)]
+pub struct ArrayRef(pub i64);
+
+impl ArrayRef {
+    pub const MAX_LEN: u32 = (1 << 24) - 1;
+
+    /// Describes `len` elements stored in the fewest bits that can hold them.
+    pub fn layout(of: Elem, len: u32) -> ArrayRef {
+        let (lo, hi) = match of {
+            Elem::Bool => (0, 1),
+            Elem::Int { lo, hi } => (lo, hi),
+        };
+        let fits = |bits: u32| match lo < 0 {
+            true => i64::MIN >> (64 - bits) <= lo && hi <= i64::MAX >> (64 - bits),
+            false => bits == 64 || hi >> bits == 0,
+        };
+        let log = (0..6).find(|&log| fits(1 << log)).unwrap_or(6);
+        ArrayRef(((lo < 0) as i64) << 27 | (log as i64) << 24 | (len & Self::MAX_LEN) as i64)
+    }
+    /// Whether this is something `layout` could have made.
+    pub(crate) fn is_layout(self) -> bool {
+        self.0 >> 28 == 0 && self.log() <= 6 && self.len() > 0
+    }
+    pub(crate) fn at(self, slot: usize) -> ArrayRef {
+        ArrayRef(self.0 | (slot as i64) << 32)
+    }
+    #[inline(always)]
+    pub(crate) fn len(self) -> i64 {
+        self.0 & Self::MAX_LEN as i64
+    }
+    #[inline(always)]
+    fn log(self) -> u32 {
+        (self.0 >> 24) as u32 & 7
+    }
+    #[inline(always)]
+    fn first(self) -> usize {
+        (self.0 as u64 >> 32) as usize
+    }
+    /// How many slots the elements take.
+    pub fn slots(self) -> usize {
+        ((self.len() as usize) << self.log()).div_ceil(64)
+    }
+    /// The slots of the whole array, if the stack has them.
+    pub(crate) fn all(self, stack: &mut [i64]) -> Option<&mut [i64]> {
+        stack.get_mut(self.first()..self.first().checked_add(self.slots())?)
+    }
+    /// One slot filled with copies of `v`.
+    pub(crate) fn pattern(self, v: i64) -> i64 {
+        (self.log()..6).fold(v, |v, log| {
+            let bits = 1 << log;
+            let low = v & ((1 << bits) - 1);
+            low | low << bits
+        })
+    }
+    /// The slot of element `i`, its first bit there and the bits it lacks to 64.
+    #[inline(always)]
+    fn find(self, i: i64) -> (usize, u32, u32) {
+        let bit = (i as u64) << self.log();
+        let spare = 64u32.wrapping_sub(1 << self.log());
+        (self.first().wrapping_add((bit >> 6) as usize), bit as u32 & 63, spare & 63)
+    }
+    /// Element `i`; None if there is no such element.
+    #[inline(always)]
+    pub(crate) fn load(self, stack: &[i64], i: i64) -> Option<i64> {
+        if i as u64 >= self.len() as u64 {
+            return None;
+        }
+        let (slot, bit, spare) = self.find(i);
+        let up = (stack.get(slot)? >> bit) << spare;
+        Some(if self.0 & 1 << 27 != 0 { up >> spare } else { (up as u64 >> spare) as i64 })
+    }
+    #[inline(always)]
+    pub(crate) fn store(self, stack: &mut [i64], i: i64, v: i64) -> Option<()> {
+        if i as u64 >= self.len() as u64 {
+            return None;
+        }
+        let (slot, bit, spare) = self.find(i);
+        let mask = u64::MAX >> spare << bit;
+        let place = stack.get_mut(slot)?;
+        *place = (*place as u64 & !mask | (v as u64) << bit & mask) as i64;
+        Some(())
+    }
 }
 
 impl Type {
@@ -55,6 +164,8 @@ impl Type {
             Type::Nil => true,
             Type::Bool => v == 0 || v == 1,
             Type::Int { lo, hi } => lo <= v && v <= hi,
+            // A number from outside is never a reference to an array.
+            Type::Array { .. } => false,
         }
     }
 }
@@ -76,6 +187,8 @@ impl fmt::Display for Type {
                 }
                 write!(f, "int[{lo}..{hi}]")
             }
+            Type::Array { of, len: Some(n) } => write!(f, "{}[{n}]", Type::from(of)),
+            Type::Array { of, len: None } => write!(f, "{}[]", Type::from(of)),
         }
     }
 }
@@ -90,8 +203,26 @@ pub struct Sig {
 impl FromStr for Type {
     type Err = String;
 
-    /// Parses `bool`, `nil`, `intN`, `uintN` or `int[lo..hi]`.
+    /// Parses `bool`, `nil`, `intN`, `uintN`, `int[lo..hi]`, and arrays of them:
+    /// `T[n]` or `T[]`.
     fn from_str(s: &str) -> Result<Type, String> {
+        let brackets = s.strip_suffix(']').and_then(|r| r.rsplit_once('['));
+        if let Some((of, len)) = brackets.filter(|(_, n)| !n.contains("..")) {
+            let of = match of.parse()? {
+                Type::Bool => Elem::Bool,
+                Type::Int { lo, hi } => Elem::Int { lo, hi },
+                Type::Array { .. } => return Err(format!("{s}: an array cannot hold arrays")),
+                Type::Nil => return Err(format!("{s}: an array cannot hold nil")),
+            };
+            let max = ArrayRef::MAX_LEN;
+            return match len.parse::<u32>() {
+                _ if len.is_empty() => Ok(Type::Array { of, len: None }),
+                Ok(n) if (1..=max).contains(&n) && !len.starts_with(['0', '+']) => {
+                    Ok(Type::Array { of, len: Some(n) })
+                }
+                _ => Err(format!("{s}: the length must be a number between 1 and {max}")),
+            };
+        }
         let width = |digits: &str, max: u32| match digits.parse::<u32>() {
             Ok(n) if (1..=max).contains(&n) && !digits.starts_with(['0', '+']) => Ok(n),
             _ => Err(format!("{s}: width must be between 1 and {max}")),
@@ -142,8 +273,12 @@ impl FromStr for Sig {
         };
         let param = |w: &str| match w.split(':').next().unwrap_or(w).parse()? {
             Type::Nil => Err("a parameter cannot have type nil".to_string()),
+            Type::Array { .. } => Err(NO_HOST_ARRAYS.to_string()),
             t => Ok(t),
         };
+        if let Type::Array { .. } = ret {
+            return Err(NO_HOST_ARRAYS.to_string());
+        }
         Ok(Sig { name, params: words.map(param).collect::<Result<_, _>>()?, ret })
     }
 }
@@ -175,6 +310,9 @@ impl fmt::Display for DecodeError {
     }
 }
 
+/// Numbers are the only values that cross the host boundary so far.
+pub(crate) const NO_HOST_ARRAYS: &str = "a host function cannot take or return an array yet";
+
 const MAGIC: &[u8; 4] = b"TVM1";
 const NO_GUARD: u16 = u16::MAX;
 
@@ -191,6 +329,11 @@ impl Module {
                     o.push(2);
                     o.extend(lo.to_le_bytes());
                     o.extend(hi.to_le_bytes());
+                }
+                Type::Array { of, len } => {
+                    o.push(3);
+                    ty(o, of.into());
+                    n(o, len.unwrap_or(0) as usize);
                 }
             }
         }
@@ -284,6 +427,15 @@ impl Reader<'_> {
             0 => Ok(Type::Nil),
             1 => Ok(Type::Bool),
             2 => Ok(Type::Int { lo: self.i64()?, hi: self.i64()? }),
+            3 => {
+                let of = match self.take::<1>()?[0] {
+                    1 => Elem::Bool,
+                    2 => Elem::Int { lo: self.i64()?, hi: self.i64()? },
+                    _ => return Err(DecodeError("unknown element type")),
+                };
+                let len = Some(self.n()?).filter(|n| *n != 0);
+                Ok(Type::Array { of, len })
+            }
             _ => Err(DecodeError("unknown type")),
         }
     }

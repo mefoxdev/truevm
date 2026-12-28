@@ -34,7 +34,7 @@ typedef enum TvmStatus {
     TVM_OK = 0,
 
     /* Nothing ran. */
-    TVM_E_ARGUMENT = 1,    /* NULL, invalid UTF-8 or a malformed signature */
+    TVM_E_ARGUMENT = 1,    /* NULL, invalid UTF-8, a malformed signature, or the function takes an array */
     TVM_E_COMPILE = 2,     /* the source has an error; the message starts with line:column */
     TVM_E_BYTECODE = 3,    /* damaged or unsafe bytecode */
     TVM_E_LINK = 4,        /* the script wants something the host did not grant */
@@ -46,7 +46,7 @@ typedef enum TvmStatus {
     TVM_TRAP_FUEL = 100,
     TVM_TRAP_STACK = 101,
     TVM_TRAP_DIVISION = 102,
-    TVM_TRAP_RANGE = 103,    /* a failed check, or a value outside its declared type */
+    TVM_TRAP_RANGE = 103,    /* a failed check, a value outside its declared type, or a bad array index */
     TVM_TRAP_REQUIRES = 104, /* the arguments break the function's `requires` */
     TVM_TRAP_HOST = 105      /* a host function returned non-zero */
 } TvmStatus;

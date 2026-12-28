@@ -23,6 +23,12 @@
 | `branches have different types` | ветки `if` дают разное | привести к одному типу |
 | `a condition must be bool` | число вместо условия | добавить сравнение |
 | ` needs a size` | написано просто `int` | указать размер |
+| `cannot prove the index is inside ` | индекс может выйти за границу массива | [проверить его](arrays.md#выйти-за-границу-нельзя) или сузить |
+| `the index is always outside ` | такого элемента точно нет | исправить индекс или длину |
+| ` is an array, not a value` | массив стоит там, где нужно число | `(at a i)`, `(len a)` или передать в функцию |
+| `a contract cannot look inside an array` | `at` в контракте | проверять элементы в коде |
+| `and can put any ` | функция записала бы в массив слишком широкие числа | сделать типы элементов одинаковыми |
+| ` is too big` | массив не помещается в функцию | уменьшить длину или тип элемента |
 
 ## При запуске
 
@@ -45,6 +51,7 @@
 | `host error` | `HostError` | `TVM_TRAP_HOST` |
 | `no function named ` | `NoFunction` | `TVM_E_NO_FUNCTION` |
 | ` arguments, got ` | `WrongCount` | `TVM_E_ARG_COUNT` |
+| ` takes an array, so only the script itself can call it` | `BadArgument` | `TVM_E_ARGUMENT` |
 
 `division by zero` в программе из нашего компилятора случиться не может: делитель уже доказан.
 Она бывает только в байткоде, который сделал кто-то другой.
