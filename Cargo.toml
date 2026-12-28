@@ -2,6 +2,10 @@
 resolver = "2"
 members = ["crates/truevm", "crates/truelisp", "crates/tvm", "crates/truevm-capi"]
 
+# The name of the repository; the folder on disk may be called differently.
+[workspace.metadata]
+repository = "truevm"
+
 [profile.release]
 opt-level = 3
 lto = "fat"
