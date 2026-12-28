@@ -1,0 +1,184 @@
+package truevm
+
+import (
+	"errors"
+	"io"
+	"strings"
+	"testing"
+)
+
+func instance(t testing.TB, src string, host Host, limits Limits) *Instance {
+	t.Helper()
+	m, err := Compile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	vm, err := m.New(host, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(vm.Close)
+	return vm
+}
+
+func wantKind(t *testing.T, err error, kind Kind, text string) {
+	t.Helper()
+	if !errors.Is(err, kind) || !strings.Contains(err.Error(), text) {
+		t.Fatalf("got %v, want kind %d with %q", err, int(kind), text)
+	}
+}
+
+func TestSignaturesAndBytecode(t *testing.T) {
+	m, err := Compile("(extern int[0..9]:dice uint8:n) (fn:add int12:a int12:b (+ a b))")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := m.Bytecode()
+	m.Close()
+	m.Close()
+	if _, err := m.New(nil, Limits{}); err == nil {
+		t.Fatal("a closed module was used")
+	}
+	m, err = Load(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if got := m.Exports(); len(got) != 1 || got[0].String() != "int[-4096..4094]:add int12 int12" {
+		t.Fatal(got)
+	}
+	if got := m.Imports(); len(got) != 1 || got[0].Name != "dice" || got[0].Result != "int[0..9]" {
+		t.Fatal(got)
+	}
+	_, err = Load(code[:len(code)-1])
+	wantKind(t, err, BadBytecode, "truncated")
+}
+
+func TestErrors(t *testing.T) {
+	_, err := Compile("(fn:f int8:a (/ 1 a))")
+	wantKind(t, err, CompileError, "1:19: cannot prove the divisor")
+	_, err = Compile("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m, _ := Compile("(extern int8:x) (fn:f (x))")
+	defer m.Close()
+	_, err = m.New(nil, Limits{})
+	wantKind(t, err, LinkError, "did not grant x")
+	_, err = m.New(Host{"int:x": nil}, Limits{})
+	wantKind(t, err, BadArgument, "needs a size")
+
+	vm := instance(t, "(fn:f int8:a (requires (> a 0)) a) (fn:spin (while true 1))", nil, Limits{Fuel: 1000})
+	_, err = vm.Call("f", 0)
+	wantKind(t, err, RequiresBroken, "requires of f")
+	_, err = vm.Call("f", 1000)
+	wantKind(t, err, OutOfRange, "1000")
+	_, err = vm.Call("f")
+	wantKind(t, err, WrongCount, "expected 1")
+	_, err = vm.Call("spin")
+	wantKind(t, err, OutOfFuel, "fuel")
+	if vm.FuelUsed() != 1000 {
+		t.Fatal(vm.FuelUsed())
+	}
+	if v, err := vm.Call("f", 5); v != 5 || err != nil {
+		t.Fatal(v, err)
+	}
+	vm.Close()
+	vm.Close()
+	_, err = vm.Call("f", 5)
+	wantKind(t, err, BadArgument, "closed")
+}
+
+func TestHostFunctions(t *testing.T) {
+	var vm *Instance
+	mode := "ok"
+	vm = instance(t, "(extern int8:ask int8:a) (fn:f int8:a (+ 1 (ask a)))", Host{
+		"int8:ask int8:a": func(a []int64) (int64, error) {
+			switch mode {
+			case "error":
+				return 0, io.ErrUnexpectedEOF
+			case "panic":
+				panic("boom")
+			case "lie":
+				return 1000, nil
+			case "again":
+				_, err := vm.Call("f", 1)
+				return 0, err
+			}
+			return a[0] * 2, nil
+		},
+	}, Limits{})
+	if v, err := vm.Call("f", 20); v != 41 || err != nil {
+		t.Fatal(v, err)
+	}
+	mode = "error"
+	_, err := vm.Call("f", 1)
+	wantKind(t, err, HostError, "unexpected EOF")
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatal("the cause was lost")
+	}
+	mode = "again"
+	_, err = vm.Call("f", 1)
+	wantKind(t, err, HostError, "already running")
+	mode = "lie"
+	_, err = vm.Call("f", 1)
+	wantKind(t, err, OutOfRange, "1000")
+	mode = "panic"
+	func() {
+		defer func() {
+			if p := recover(); p != "boom" {
+				t.Fatal(p)
+			}
+		}()
+		vm.Call("f", 1)
+		t.Fatal("the panic was swallowed")
+	}()
+	mode = "ok"
+	if v, err := vm.Call("f", 1); v != 3 || err != nil {
+		t.Fatal("unusable after a panic:", v, err)
+	}
+}
+
+func TestInstancesAreIndependent(t *testing.T) {
+	m, err := Compile("(extern uint32:id) (fn:f uint16:n (let (uint32:x 0) (for i 0 n (set x (id))) x))")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	done := make(chan error)
+	for id := int64(0); id < 8; id++ {
+		go func() {
+			vm, err := m.New(Host{"uint32:id": func([]int64) (int64, error) { return id, nil }}, Limits{})
+			if err == nil {
+				defer vm.Close()
+				var v int64
+				if v, err = vm.Call("f", 2000); err == nil && v != id {
+					err = errors.New("instances share state")
+				}
+			}
+			done <- err
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func BenchmarkCall(b *testing.B) {
+	vm := instance(b, "(fn:f int8:a a)", nil, Limits{})
+	for i := 0; i < b.N; i++ {
+		vm.Call("f", 1)
+	}
+}
+
+func BenchmarkHostCall(b *testing.B) {
+	vm := instance(b, "(extern int8:g int8:a) (fn:f uint32:n (for i 0 n (g 1)))",
+		Host{"int8:g int8": func(a []int64) (int64, error) { return a[0], nil }}, Limits{Fuel: 1 << 60})
+	if _, err := vm.Call("f", int64(b.N)); err != nil {
+		b.Fatal(err)
+	}
+}

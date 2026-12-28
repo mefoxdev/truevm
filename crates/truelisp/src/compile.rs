@@ -1,0 +1,1368 @@
+//! Type inference and code generation in one walk.
+//!
+//! Every integer expression has a range, so the walk proves that arithmetic is
+//! exact, arguments fit their parameters and divisors are not zero. Where
+//! ranges are not enough, and for contracts, it asks the prover, which also
+//! knows how values relate to each other (see `Val::term` and `Gen::facts`).
+//!
+//! Function
+//! result types depend on each other, so the whole program is walked until
+//! they stop changing; the code from the last walk is the output.
+
+use crate::prove::{impossible, prove, Budget, Fact, Lin, Sym};
+use crate::reader::{read, Expr, Node};
+use crate::types::{Range, Ty, MAX, MIN};
+use crate::{err, Error, Pos};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
+use truevm::{Code, Func, Module, Op, Sig};
+
+/// Name of the function holding top-level expressions.
+pub const MAIN: &str = "main";
+
+const RESERVED: &[&str] = &[
+    "fn", "extern", "do", "if", "let", "set", "while", "for", "and", "or", "not", "true", "false",
+    "requires", "ensures", "invariant", "prove", "+", "-", "*", "/", "%", "<", "<=", ">", ">=", "=", "!=",
+];
+
+/// How many cases the prover may examine: for a required proof, and for an
+/// optional one that only sharpens a type.
+const EFFORT: u32 = 2000;
+const QUICK: u32 = 50;
+/// The prover's budget for one compilation, about half a second. Ordinary
+/// programs use well under a hundredth of it.
+const WORK: u64 = 30_000_000;
+
+#[derive(Clone)]
+struct Def<'a> {
+    pos: Pos,
+    name: String,
+    params: Vec<(String, Ty)>,
+    /// Declared for hosts. For functions, the best guess so far.
+    ret: Cell<Ty>,
+    requires: Vec<&'a Expr>,
+    ensures: Vec<&'a Expr>,
+    body: &'a [Expr],
+}
+
+/// A compiled expression.
+struct Val {
+    ty: Ty,
+    reg: u16,
+    /// The value as the prover sees it; meaningless unless int or bool.
+    term: Lin,
+}
+
+struct Var {
+    name: String,
+    reg: u16,
+    /// Declared type; only declared variables can be `set`.
+    decl: Option<Ty>,
+    /// What is known about the value at this point.
+    now: Ty,
+    term: Lin,
+}
+
+struct Gen<'a> {
+    fns: &'a [Def<'a>],
+    hosts: &'a [Def<'a>],
+    module: &'a mut Module,
+    budget: &'a Budget,
+    code: Vec<Op>,
+    vars: Vec<Var>,
+    next: u16,
+    nregs: u16,
+    /// Everything known to hold at this point.
+    facts: Vec<Fact>,
+    syms: Sym,
+    /// Symbols standing for products and quotients of unknowns, so that equal
+    /// expressions get equal symbols.
+    products: BTreeMap<(&'static str, Lin, Lin), Lin>,
+}
+
+pub fn compile(src: &str) -> Result<Module, Error> {
+    let forms = read(src)?;
+    let (mut fns, mut hosts): (Vec<Def>, Vec<Def>) = (Vec::new(), Vec::new());
+    let mut main: Vec<Expr> = Vec::new();
+    for f in &forms {
+        let d = match f.form() {
+            Some((h, rest)) if h == "fn" || h.starts_with("fn:") => define(f.pos, h, rest)?,
+            Some(("extern", rest)) => declare(f.pos, rest)?,
+            _ => {
+                main.push(f.clone());
+                continue;
+            }
+        };
+        if fns.iter().chain(&hosts).any(|o| o.name == d.name) {
+            return err(f.pos, format!("{} is already defined", d.name));
+        }
+        if d.body.is_empty() { &mut hosts } else { &mut fns }.push(d);
+    }
+    if let Some(first) = main.first() {
+        if fns.iter().chain(&hosts).any(|f| f.name == MAIN) {
+            return err(first.pos, "top-level expressions cannot be mixed with fn:main");
+        }
+        let def = Def {
+            pos: first.pos, name: MAIN.into(), params: vec![], ret: Cell::new(Ty::Never),
+            requires: vec![], ensures: vec![], body: &main,
+        };
+        fns.push(def);
+    }
+    // Inside the program callers prove `requires`. A host call cannot, so the
+    // VM runs a guard function first.
+    let mut guard_of = vec![None; fns.len()];
+    let mut guards = Vec::new();
+    for (i, f) in fns.iter().enumerate().filter(|(_, f)| !f.requires.is_empty()) {
+        guard_of[i] = u16::try_from(fns.len() + guards.len()).ok();
+        let node = |s: &str| Expr { pos: f.pos, node: Node::Sym(s.into()) };
+        let all = [node("and")].into_iter().chain(f.requires.iter().map(|&e| e.clone())).collect();
+        guards.push([Expr { pos: f.pos, node: Node::List(all) }]);
+    }
+    let guarded: Vec<Def> = fns.iter().filter(|f| !f.requires.is_empty()).cloned().collect();
+    for (f, body) in guarded.into_iter().zip(&guards) {
+        guard_of.push(None);
+        fns.push(Def {
+            name: format!("requires:{}", f.name),
+            ret: Cell::new(Ty::Never), requires: vec![], ensures: vec![], body, ..f
+        });
+    }
+    // Result types start empty and grow until every function's body agrees with
+    // what its callers assumed. Callees go first, so without recursion the
+    // second round only confirms the first. With recursion, bounds that still
+    // grow after a few rounds jump to the next intN, and extra rounds take back
+    // what the jumps overshot.
+    const SETTLE: u32 = 8;
+    const GIVE_UP: u32 = 300;
+    let order = callees_first(&fns);
+    let budget = Budget::new(WORK);
+    let mut extra = 4;
+    let mut round = 0;
+    loop {
+        round += 1;
+        let mut module = Module {
+            hosts: hosts.iter().map(|h| sig(h, h.ret.get())).collect(),
+            ..Module::default()
+        };
+        let mut done: Vec<Option<Func>> = fns.iter().map(|_| None).collect();
+        let mut grew = None;
+        let mut tighter = Vec::new();
+        for &i in &order {
+            let f = &fns[i];
+            let mut g = Gen {
+                fns: &fns, hosts: &hosts, module: &mut module, budget: &budget,
+                code: vec![], vars: vec![], next: 0, nregs: 1,
+                facts: vec![], syms: 0, products: BTreeMap::new(),
+            };
+            let ret = g.function(f).map_err(|mut e| {
+                if budget.empty() {
+                    e.msg += "\n  note: the program is too hard to verify: the prover's budget \
+                              ran out. Shorter functions and contracts between them help";
+                } else if round > SETTLE {
+                    e.msg += "\n  note: a recursive result keeps growing here; \
+                              bound it with (check:TYPE ..), (clamp:TYPE ..) or (wrap:intN ..)";
+                }
+                e
+            })?;
+            let (nregs, code) = (g.nregs, g.code);
+            done[i] = Some(Func { sig: sig(f, ret), nregs, guard: guard_of[i], code });
+            let old = f.ret.get();
+            if !ret.within(old) {
+                grew = Some(f);
+                let all = old.hull(ret).unwrap_or(ret);
+                f.ret.set(match (old, all) {
+                    (Ty::Int(old), Ty::Int(all)) if round > SETTLE => Ty::Int(all.widen(old)),
+                    _ => all,
+                });
+            } else if ret != old {
+                tighter.push((f, ret));
+            }
+        }
+        if let Some(f) = grew {
+            if round == GIVE_UP {
+                return err(f.pos, format!("cannot settle the result type of {}", f.name));
+            }
+            continue;
+        }
+        // Nothing grew, so every body was compiled against assumptions that
+        // hold and this module is sound. Try to tighten it.
+        if extra == 0 || tighter.is_empty() {
+            module.funcs = done.into_iter().flatten().collect();
+            return Ok(module);
+        }
+        extra -= 1;
+        tighter.into_iter().for_each(|(f, ret)| f.ret.set(ret));
+    }
+}
+
+/// Function indexes ordered so that callees come before callers, except within
+/// recursion.
+fn callees_first(fns: &[Def]) -> Vec<usize> {
+    fn calls(e: &Expr, by_name: &HashMap<&str, usize>, out: &mut Vec<usize>) {
+        if let Some(items) = e.list() {
+            out.extend(items.first().and_then(Expr::sym).and_then(|s| by_name.get(s)));
+            items.iter().for_each(|e| calls(e, by_name, out));
+        }
+    }
+    let by_name: HashMap<&str, usize> =
+        fns.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
+    let mut seen = vec![false; fns.len()];
+    let mut order = Vec::new();
+    // An explicit stack: call chains can be as long as the program.
+    let mut stack: Vec<(usize, bool)> = (0..fns.len()).rev().map(|i| (i, false)).collect();
+    while let Some((i, callees_done)) = stack.pop() {
+        if callees_done {
+            order.push(i);
+        } else if !std::mem::replace(&mut seen[i], true) {
+            stack.push((i, true));
+            let mut next = Vec::new();
+            fns[i].body.iter().for_each(|e| calls(e, &by_name, &mut next));
+            stack.extend(next.into_iter().filter(|&n| !seen[n]).map(|n| (n, false)));
+        }
+    }
+    order
+}
+
+fn sig(d: &Def, ret: Ty) -> Sig {
+    let params = d.params.iter().map(|(_, t)| t.vm()).collect();
+    Sig { name: d.name.clone(), params, ret: ret.vm() }
+}
+
+fn check_name(pos: Pos, name: &str) -> Result<String, Error> {
+    if name.is_empty() || name.contains(':') || RESERVED.contains(&name) {
+        return err(pos, format!("{name:?} cannot be used as a name"));
+    }
+    Ok(name.into())
+}
+
+/// Splits `type:name`.
+fn typed(e: &Expr) -> Result<(String, Ty), Error> {
+    match e.sym().and_then(|s| s.rsplit_once(':')) {
+        Some((t, name)) => {
+            let ty = Ty::parse(t).or_else(|m| err(e.pos, m))?;
+            Ok((check_name(e.pos, name)?, ty))
+        }
+        None => err(e.pos, "expected type:name, for example int12:a"),
+    }
+}
+
+fn param(e: &Expr) -> Result<(String, Ty), Error> {
+    match typed(e)? {
+        (_, Ty::Nil) => err(e.pos, "a value cannot have type nil"),
+        p => Ok(p),
+    }
+}
+
+fn params(es: &[Expr]) -> Result<Vec<(String, Ty)>, Error> {
+    let mut out: Vec<(String, Ty)> = Vec::new();
+    for e in es {
+        let p = param(e)?;
+        if out.iter().any(|(n, _)| *n == p.0) {
+            return err(e.pos, format!("parameter {} is repeated", p.0));
+        }
+        out.push(p);
+    }
+    Ok(out)
+}
+
+/// `(fn:name type:arg ... body ...)`
+fn define<'a>(pos: Pos, head: &str, rest: &'a [Expr]) -> Result<Def<'a>, Error> {
+    let Some(name) = head.strip_prefix("fn:") else {
+        return err(pos, "a function needs a name: (fn:name type:arg .. body)");
+    };
+    let is_param = |e: &Expr| e.sym().is_some_and(|s| s.contains(':'));
+    let n = rest.iter().position(|e| !is_param(e)).unwrap_or(rest.len());
+    let (ps, mut body) = rest.split_at(n);
+    let (mut requires, mut ensures) = (Vec::new(), Vec::new());
+    while let Some((e, (kind @ ("requires" | "ensures"), clauses))) =
+        body.first().and_then(|e| Some((e, e.form()?)))
+    {
+        if clauses.is_empty() {
+            return err(e.pos, format!("{kind} needs a condition"));
+        }
+        if kind == "requires" { &mut requires } else { &mut ensures }.extend(clauses);
+        body = &body[1..];
+    }
+    if let Some(e) = ps.iter().find(|e| e.sym().is_some_and(|s| s.ends_with(":result"))) {
+        return err(e.pos, "result names the function's result, not a parameter");
+    }
+    if body.is_empty() {
+        return err(pos, format!("function {name} has no body"));
+    }
+    Ok(Def { pos, name: check_name(pos, name)?, params: params(ps)?, ret: Cell::new(Ty::Never), requires, ensures, body })
+}
+
+/// `(extern type:name type:arg ...)`
+fn declare(pos: Pos, rest: &[Expr]) -> Result<Def<'_>, Error> {
+    let Some((head, ps)) = rest.split_first() else {
+        return err(pos, "expected (extern type:name type:arg ..)");
+    };
+    if let Some(e) = ps.iter().find(|e| e.list().is_some()) {
+        return err(e.pos, "extern cannot have contracts: the compiler does not see host code");
+    }
+    let (name, ret) = typed(head)?;
+    Ok(Def { pos, name, params: params(ps)?, ret: Cell::new(ret), requires: vec![], ensures: vec![], body: &[] })
+}
+
+/// Collects variables that `e` assigns but does not itself declare.
+fn assigned(e: &Expr, local: &mut Vec<String>, out: &mut Vec<String>) {
+    let Some(items) = e.list() else { return };
+    let depth = local.len();
+    match e.form() {
+        Some(("set", [target, value])) => {
+            if let Some(n) = target.sym().filter(|n| !local.iter().any(|l| l == n)) {
+                out.push(n.into());
+            }
+            assigned(value, local, out);
+        }
+        Some(("let", [binds, body @ ..])) => {
+            for pair in binds.list().unwrap_or(&[]).chunks(2) {
+                pair[1..].iter().for_each(|e| assigned(e, local, out));
+                if let Some(s) = pair[0].sym() {
+                    local.push(s.rsplit(':').next().unwrap_or(s).into());
+                }
+            }
+            body.iter().for_each(|e| assigned(e, local, out));
+        }
+        _ => items.iter().for_each(|e| assigned(e, local, out)),
+    }
+    local.truncate(depth);
+}
+
+fn assigned_in<'e>(es: impl IntoIterator<Item = &'e Expr>) -> Vec<String> {
+    let mut out = Vec::new();
+    es.into_iter().for_each(|e| assigned(e, &mut Vec::new(), &mut out));
+    out
+}
+
+/// Operands and conditions may not assign outer variables, so the order they
+/// run in can never change a result.
+fn no_assignment(es: &[Expr]) -> Result<(), Error> {
+    for e in es {
+        if let Some(n) = assigned_in([e]).first() {
+            return err(e.pos, format!("{n} is set inside an operand; do it in a separate step"));
+        }
+    }
+    Ok(())
+}
+
+/// Contracts are evaluated by the prover, so they may only contain pure
+/// arithmetic and logic.
+fn pure(e: &Expr) -> Result<(), Error> {
+    const ALLOWED: &[&str] =
+        &["+", "-", "*", "/", "%", "<", "<=", ">", ">=", "=", "!=", "and", "or", "not"];
+    match e.form() {
+        Some((op, args)) if ALLOWED.contains(&op) => args.iter().try_for_each(pure),
+        None if e.list().is_none() => Ok(()),
+        _ => err(e.pos, format!("{e} cannot be used in a contract, only arithmetic and logic")),
+    }
+}
+
+/// Splits leading `(invariant ..)` forms from a loop body.
+fn invariants(mut body: &[Expr]) -> (Vec<&Expr>, &[Expr]) {
+    let mut out = Vec::new();
+    while let Some(("invariant", clauses)) = body.first().and_then(Expr::form) {
+        out.extend(clauses);
+        body = &body[1..];
+    }
+    (out, body)
+}
+
+fn inside(t: &Lin, r: Range) -> Fact {
+    Fact::And(vec![Fact::le(&Lin::num(r.lo), t), Fact::le(t, &Lin::num(r.hi))])
+}
+
+fn is_true(t: &Lin) -> Fact {
+    Fact::le(&Lin::num(1), t)
+}
+
+type State = Vec<(Ty, Lin)>;
+
+impl<'a> Gen<'a> {
+    fn function(&mut self, f: &Def) -> Result<Ty, Error> {
+        for (name, ty) in &f.params {
+            let reg = self.alloc(f.pos)?;
+            let term = self.fresh(*ty);
+            self.vars.push(Var { name: name.clone(), reg, decl: None, now: *ty, term });
+        }
+        for e in &f.requires {
+            if !self.assume(e)? || impossible(&self.facts, EFFORT, self.budget) {
+                return err(e.pos, format!("requires can never hold: {e}"));
+            }
+        }
+        let v = self.body(f.pos, f.body, None)?;
+        self.emit(f.pos, Op::new(Code::Ret, v.reg, 0, 0))?;
+        if v.ty == Ty::Never {
+            return Ok(v.ty);
+        }
+        if v.ty != Ty::Nil {
+            let name = "result".into();
+            self.vars.push(Var { name, reg: v.reg, decl: None, now: v.ty, term: v.term });
+        }
+        for e in &f.ensures {
+            self.must(e.pos, e, "ensures")?;
+        }
+        Ok(if v.ty == Ty::Nil { v.ty } else { self.vars[self.vars.len() - 1].now })
+    }
+
+    /// A new unknown of the given type.
+    fn fresh(&mut self, ty: Ty) -> Lin {
+        self.syms += 1;
+        let t = Lin::sym(self.syms);
+        match ty {
+            Ty::Int(r) => {
+                self.facts.push(inside(&t, r));
+                if r.nz {
+                    self.facts.push(Fact::eq(&t, &Lin::num(0)).not());
+                }
+            }
+            Ty::Bool => self.facts.push(inside(&t, Range::new(0, 1))),
+            Ty::Never | Ty::Nil => {}
+        }
+        t
+    }
+
+    /// A bool value that is 1 exactly when `f` holds.
+    fn reify(&mut self, f: Fact) -> Lin {
+        let t = self.fresh(Ty::Bool);
+        let name = self.syms;
+        let yes = Fact::And(vec![f.clone(), is_true(&t)]);
+        let no = Fact::And(vec![f.not(), is_true(&t).not()]);
+        self.facts.push(Fact::Define(name, Box::new(Fact::Or(vec![yes, no]))));
+        t
+    }
+
+    fn proves(&self, goal: &Fact, effort: u32) -> bool {
+        prove(&self.facts, goal, effort, self.budget)
+    }
+
+    /// Evaluates a contract condition without generating code.
+    fn ghost(&mut self, e: &Expr) -> Result<Fact, Error> {
+        pure(e)?;
+        let code = std::mem::take(&mut self.code);
+        let (next, nregs, consts) = (self.next, self.nregs, self.module.consts.len());
+        let fact = self.branch(e, false)?.1;
+        self.code = code;
+        (self.next, self.nregs) = (next, nregs);
+        self.module.consts.truncate(consts);
+        Ok(fact)
+    }
+
+    /// Takes a condition as given. Returns false if it clearly cannot hold.
+    fn assume(&mut self, e: &Expr) -> Result<bool, Error> {
+        let f = self.ghost(e)?;
+        self.facts.push(f);
+        Ok(self.narrow(e, true))
+    }
+
+    /// Proves a condition or reports an error at `pos`.
+    fn must(&mut self, pos: Pos, e: &Expr, what: &str) -> Result<(), Error> {
+        let f = self.ghost(e)?;
+        if !self.proves(&f, EFFORT) {
+            let wrong = self.proves(&f.not(), EFFORT);
+            let verdict = if wrong { "this is false" } else { "cannot prove" };
+            return err(pos, format!("{what}: {verdict}: {e}"));
+        }
+        self.facts.push(f);
+        self.narrow(e, true);
+        Ok(())
+    }
+
+    fn alloc(&mut self, pos: Pos) -> Result<u16, Error> {
+        let r = self.next;
+        if r == u16::MAX {
+            return err(pos, "function needs too many registers");
+        }
+        self.next += 1;
+        self.nregs = self.nregs.max(self.next);
+        Ok(r)
+    }
+
+    fn dst(&mut self, pos: Pos, dst: Option<u16>) -> Result<u16, Error> {
+        dst.map_or_else(|| self.alloc(pos), Ok)
+    }
+
+    fn emit(&mut self, pos: Pos, op: Op) -> Result<usize, Error> {
+        if self.code.len() == u16::MAX as usize {
+            return err(pos, "function is too long");
+        }
+        self.code.push(op);
+        Ok(self.code.len() - 1)
+    }
+
+    /// Points forward jumps at the next instruction.
+    fn land(&mut self, jumps: Vec<usize>) {
+        let here = self.code.len() as u16;
+        for j in jumps {
+            let op = &mut self.code[j];
+            match op.code {
+                Code::Jmp => op.a = here,
+                Code::Jz | Code::Jnz => op.b = here,
+                _ => op.c = here,
+            }
+        }
+    }
+
+    fn range_index(&mut self, pos: Pos, r: Range) -> Result<u16, Error> {
+        let key = (r.lo as i64, r.hi as i64);
+        let all = &mut self.module.ranges;
+        let i = all.iter().position(|k| *k == key).unwrap_or_else(|| {
+            all.push(key);
+            all.len() - 1
+        });
+        u16::try_from(i).or_else(|_| err(pos, "too many distinct ranges"))
+    }
+
+    fn load(&mut self, pos: Pos, dst: u16, v: i64) -> Result<(), Error> {
+        let op = match i32::try_from(v) {
+            Ok(v) => Op::ldi(dst, v),
+            Err(_) => {
+                let all = &mut self.module.consts;
+                let i = all.iter().position(|k| *k == v).unwrap_or_else(|| {
+                    all.push(v);
+                    all.len() - 1
+                });
+                if i > u16::MAX as usize {
+                    return err(pos, "too many constants");
+                }
+                Op::new(Code::LdK, dst, i as u16, 0)
+            }
+        };
+        self.emit(pos, op).map(drop)
+    }
+
+    fn var(&self, name: &str) -> Option<usize> {
+        self.vars.iter().rposition(|v| v.name == name)
+    }
+
+    fn state(&self) -> State {
+        self.vars.iter().map(|v| (v.now, v.term.clone())).collect()
+    }
+
+    fn restore(&mut self, state: &State) {
+        for (v, (now, term)) in self.vars.iter_mut().zip(state) {
+            v.now = *now;
+            v.term = term.clone();
+        }
+    }
+
+    /// Forgets facts about variables a loop body changes.
+    fn forget(&mut self, body: &[Expr]) {
+        for n in assigned_in(body) {
+            if let Some(i) = self.var(&n) {
+                let ty = self.vars[i].decl.unwrap_or(self.vars[i].now);
+                self.vars[i].now = ty;
+                self.vars[i].term = self.fresh(ty);
+            }
+        }
+    }
+
+    fn body(&mut self, pos: Pos, es: &[Expr], dst: Option<u16>) -> Result<Val, Error> {
+        let Some((last, init)) = es.split_last() else { return err(pos, "expected an expression") };
+        let mut dead = false;
+        for e in init {
+            let mark = self.next;
+            dead |= self.expr(e, None)?.ty == Ty::Never;
+            self.next = mark;
+        }
+        let v = self.expr(last, dst)?;
+        Ok(Val { ty: if dead { Ty::Never } else { v.ty }, ..v })
+    }
+
+    fn nil(reg: u16) -> Val {
+        Val { ty: Ty::Nil, reg, term: Lin::default() }
+    }
+
+    fn never(reg: u16) -> Val {
+        Val { ty: Ty::Never, reg, term: Lin::default() }
+    }
+
+    /// Compiles `e`. The value ends up in `dst` when given, otherwise in a
+    /// fresh temporary or the variable itself.
+    fn expr(&mut self, e: &Expr, dst: Option<u16>) -> Result<Val, Error> {
+        let pos = e.pos;
+        let (head, args) = match &e.node {
+            Node::Int(n) => {
+                let reg = self.dst(pos, dst)?;
+                self.load(pos, reg, *n)?;
+                let n = *n as i128;
+                return Ok(Val { ty: Ty::Int(Range::new(n, n)), reg, term: Lin::num(n) });
+            }
+            Node::Sym(s) if s == "true" || s == "false" => {
+                let reg = self.dst(pos, dst)?;
+                let n = (s == "true") as i64;
+                self.load(pos, reg, n)?;
+                return Ok(Val { ty: Ty::Bool, reg, term: Lin::num(n as i128) });
+            }
+            Node::Sym(s) => {
+                let Some(i) = self.var(s) else { return err(pos, format!("unknown name {s}")) };
+                let (ty, reg, term) = (self.vars[i].now, self.vars[i].reg, self.vars[i].term.clone());
+                if let Some(d) = dst.filter(|d| *d != reg) {
+                    self.emit(pos, Op::new(Code::Mov, d, reg, 0))?;
+                }
+                return Ok(Val { ty, reg: dst.unwrap_or(reg), term });
+            }
+            Node::List(_) => match e.form() {
+                Some(f) => f,
+                None => return err(pos, "expected (name ..)"),
+            },
+        };
+        match head {
+            "+" | "-" | "*" | "/" | "%" => self.arith(e, dst, false),
+            "<" | "<=" | ">" | ">=" | "=" | "!=" => self.compare(pos, head, args, dst),
+            "and" | "or" | "not" => {
+                let d = self.dst(pos, dst)?;
+                let (f, fact) = self.branch(e, false)?;
+                self.load(pos, d, 1)?;
+                let end = self.emit(pos, Op::new(Code::Jmp, 0, 0, 0))?;
+                self.land(f);
+                self.load(pos, d, 0)?;
+                self.land(vec![end]);
+                Ok(Val { ty: Ty::Bool, reg: d, term: self.reify(fact) })
+            }
+            "do" => self.body(pos, args, dst),
+            "if" => self.if_(pos, args, dst),
+            "let" => self.let_(pos, args, dst),
+            "set" => self.set(pos, args),
+            "prove" => {
+                let [x] = args else { return err(pos, "prove needs one condition") };
+                self.must(pos, x, "prove")?;
+                Ok(Self::nil(self.dst(pos, dst)?))
+            }
+            "requires" | "ensures" => {
+                err(pos, format!("{head} must come right after the parameters of a function"))
+            }
+            "invariant" => err(pos, "invariant must come first in the body of a loop"),
+            "while" => self.while_(pos, args),
+            "for" => self.for_(pos, args),
+            _ if head.contains(':') => self.convert(pos, head, args, dst),
+            _ => self.call(pos, head, args, dst),
+        }
+    }
+
+    fn int(
+        &mut self, e: &Expr, modular: bool, dst: Option<u16>,
+    ) -> Result<(Option<Range>, u16, Lin), Error> {
+        let arith = matches!(e.form(), Some(("+" | "-" | "*", _)));
+        let v = if modular && arith { self.arith(e, dst, true)? } else { self.expr(e, dst)? };
+        match v.ty {
+            Ty::Int(x) => Ok((Some(x), v.reg, v.term)),
+            Ty::Never => Ok((None, v.reg, v.term)),
+            t => err(e.pos, format!("expected an integer, found {t}")),
+        }
+    }
+
+    /// The term for `a op b`, where `out` is the range of the result. The
+    /// prover is linear, so other operations become symbols with facts.
+    fn combine(&mut self, op: &str, (a, ra): (&Lin, Range), (b, rb): (&Lin, Range), out: Range) -> Lin {
+        let linear = match (op, a.constant(), b.constant()) {
+            ("+", ..) => a.plus(b, 1),
+            ("-", ..) => a.plus(b, -1),
+            ("*", _, Some(k)) => Lin::num(0).plus(a, k),
+            ("*", Some(k), _) => Lin::num(0).plus(b, k),
+            ("%", _, Some(d)) if d > 0 => {
+                let q = self.combine("/", (a, ra), (b, rb), ra.div(rb));
+                a.plus(&q, -d)
+            }
+            _ => None,
+        };
+        if let Some(t) = linear {
+            if op == "%" {
+                self.facts.push(inside(&t, out));
+            }
+            return t;
+        }
+        let key = match op {
+            "*" if a > b => ("*", b.clone(), a.clone()),
+            "*" => ("*", a.clone(), b.clone()),
+            "/" => ("/", a.clone(), b.clone()),
+            "%" => ("%", a.clone(), b.clone()),
+            _ => return self.fresh(Ty::Int(out)),
+        };
+        let t = match self.products.get(&key) {
+            Some(t) => t.clone(),
+            None => {
+                self.syms += 1;
+                self.products.insert(key, Lin::sym(self.syms));
+                Lin::sym(self.syms)
+            }
+        };
+        self.facts.push(inside(&t, out));
+        let zero = Lin::num(0);
+        if op == "/" {
+            let by = b.constant().filter(|d| *d > 0);
+            if let Some((d, back)) = by.and_then(|d| Some((d, zero.plus(&t, d)?))) {
+                // Truncation: t*d is within d-1 of a, on the side of zero.
+                let slack = Lin::num(d - 1);
+                let near = |small: &Lin, big: &Lin| match big.plus(small, -1) {
+                    Some(gap) => vec![Fact::le(&zero, &gap), Fact::le(&gap, &slack)],
+                    None => vec![],
+                };
+                let (mut pos, mut neg) = (near(&back, a), near(a, &back));
+                pos.push(Fact::le(&zero, a));
+                neg.push(Fact::lt(a, &zero));
+                self.facts.push(match (ra.lo >= 0, ra.hi < 0) {
+                    (true, _) => Fact::And(pos),
+                    (_, true) => Fact::And(neg),
+                    _ => Fact::Or(vec![Fact::And(pos), Fact::And(neg)]),
+                });
+            }
+        }
+        if ra.lo >= 0 && rb.lo >= 1 {
+            match op {
+                "*" => self.facts.push(Fact::le(a, &t)),
+                "/" => self.facts.push(Fact::le(&t, a)),
+                _ => self.facts.extend([Fact::le(&t, a), Fact::lt(&t, b)]),
+            }
+        }
+        t
+    }
+
+    /// `modular`: the result is about to be wrapped, so int64 overflow in
+    /// + - * is harmless (the VM computes modulo 2^64).
+    fn arith(&mut self, e: &Expr, dst: Option<u16>, modular: bool) -> Result<Val, Error> {
+        let pos = e.pos;
+        let Some((op, args)) = e.form() else { return err(pos, "expected (op ..)") };
+        no_assignment(args)?;
+        let zero = [Expr { pos, node: Node::Int(0) }];
+        let (first, rest) = match args {
+            [x] if op == "-" => (&zero[0], std::slice::from_ref(x)),
+            [first, rest @ ..] if !rest.is_empty() => (first, rest),
+            _ => return err(pos, format!("{op} needs at least two operands")),
+        };
+        let mark = self.next;
+        let (mut acc, mut ra, mut term) = self.int(first, modular, None)?;
+        for (i, x) in rest.iter().enumerate() {
+            // A small literal on the right of + or - needs no register.
+            let small = match x.node {
+                Node::Int(n) if op == "+" => i16::try_from(n).ok(),
+                Node::Int(n) if op == "-" => n.checked_neg().and_then(|n| i16::try_from(n).ok()),
+                _ => None,
+            };
+            let (mut y, rb, ty) = match (small, &x.node) {
+                (Some(_), Node::Int(n)) => {
+                    let n = *n as i128;
+                    (Some(Range::new(n, n)), 0, Lin::num(n))
+                }
+                _ => self.int(x, modular, None)?,
+            };
+            if matches!(op, "/" | "%") && y.is_some_and(Range::has_zero) {
+                if !self.proves(&Fact::eq(&ty, &Lin::num(0)).not(), EFFORT) {
+                    return err(
+                        x.pos,
+                        "cannot prove the divisor is not 0; guard it: (if (= d 0) .. (/ n d))",
+                    );
+                }
+                y = Some(y.and_then(|r| r.without(0)).unwrap_or(Range::new(1, 1)));
+            }
+            if let (Some(a), Some(b)) = (acc, y) {
+                let mut out = match op {
+                    "+" => a.add(b),
+                    "-" => a.sub(b),
+                    "*" => a.mul(b),
+                    "/" => a.div(b),
+                    _ => a.rem(b),
+                };
+                term = self.combine(op, (&term, a), (&ty, b), out);
+                // The operands may be known to be ordered.
+                if op == "-" && out.lo < 0 && out.hi >= 0 && self.proves(&Fact::le(&Lin::num(0), &term), QUICK) {
+                    out.lo = 0;
+                }
+                if out.lo < MIN || out.hi > MAX {
+                    if self.proves(&inside(&term, Range::FULL), QUICK) {
+                        out = out.meet(Range::FULL).unwrap_or(Range::FULL);
+                    } else if modular {
+                        out = Range::FULL;
+                        term = self.fresh(Ty::Int(out));
+                    } else {
+                        return err(
+                            pos,
+                            format!(
+                                "result needs int{}, but the widest integer is int64. Narrow the \
+                                 operands or use (wrap:int64 ..)",
+                                out.bits()
+                            ),
+                        );
+                    }
+                }
+                acc = Some(out);
+            } else {
+                acc = None;
+            }
+            self.next = mark;
+            let last = i + 1 == rest.len();
+            let d = self.dst(pos, dst.filter(|_| last))?;
+            let code = match op {
+                "+" => Code::Add,
+                "-" => Code::Sub,
+                "*" => Code::Mul,
+                "/" => Code::Div,
+                _ => Code::Rem,
+            };
+            self.emit(pos, match small {
+                Some(n) => Op::new(Code::AddI, d, ra, n as u16),
+                None => Op::new(code, d, ra, rb),
+            })?;
+            ra = d;
+        }
+        Ok(Val { ty: acc.map_or(Ty::Never, Ty::Int), reg: ra, term })
+    }
+
+    /// Compiles both sides of a comparison. Returns the operands, with > and
+    /// >= turned around, and what the comparison says.
+    fn sides(&mut self, pos: Pos, op: &str, args: &[Expr]) -> Result<(u16, u16, Fact), Error> {
+        let [a, b] = args else { return err(pos, format!("{op} needs two operands")) };
+        no_assignment(args)?;
+        let Val { ty: ta, reg: ra, term: xa } = self.expr(a, None)?;
+        let Val { ty: tb, reg: rb, term: xb } = self.expr(b, None)?;
+        let ordered = !matches!(op, "=" | "!=");
+        for (t, e) in [(ta, a), (tb, b)] {
+            if t == Ty::Nil || (ordered && t == Ty::Bool) {
+                return err(e.pos, format!("{op} cannot compare {t}"));
+            }
+        }
+        if ta.hull(tb).is_none() {
+            return err(pos, format!("{op} cannot compare {ta} with {tb}"));
+        }
+        Ok(match op {
+            "<" => (ra, rb, Fact::lt(&xa, &xb)),
+            "<=" => (ra, rb, Fact::le(&xa, &xb)),
+            ">" => (rb, ra, Fact::lt(&xb, &xa)),
+            ">=" => (rb, ra, Fact::le(&xb, &xa)),
+            "=" => (ra, rb, Fact::eq(&xa, &xb)),
+            _ => (ra, rb, Fact::eq(&xa, &xb).not()),
+        })
+    }
+
+    fn compare(
+        &mut self, pos: Pos, op: &str, args: &[Expr], dst: Option<u16>,
+    ) -> Result<Val, Error> {
+        let mark = self.next;
+        let (a, b, fact) = self.sides(pos, op, args)?;
+        self.next = mark;
+        let d = self.dst(pos, dst)?;
+        let code = match op {
+            "<" | ">" => Code::Lt,
+            "<=" | ">=" => Code::Le,
+            "=" => Code::Eq,
+            _ => Code::Ne,
+        };
+        self.emit(pos, Op::new(code, d, a, b))?;
+        Ok(Val { ty: Ty::Bool, reg: d, term: self.reify(fact) })
+    }
+
+    /// Compiles a condition that jumps when it equals `when` and falls
+    /// through otherwise. Returns the jumps to patch and the condition itself.
+    fn branch(&mut self, e: &Expr, when: bool) -> Result<(Vec<usize>, Fact), Error> {
+        let pos = e.pos;
+        no_assignment(std::slice::from_ref(e))?;
+        let mark = self.next;
+        let out = match e.form() {
+            Some((op @ ("<" | "<=" | ">" | ">=" | "=" | "!="), args)) => {
+                let (a, b, fact) = self.sides(pos, op, args)?;
+                let (code, a, b) = match (op, when) {
+                    ("<" | ">", true) => (Code::JLt, a, b),
+                    ("<" | ">", false) => (Code::JLe, b, a),
+                    ("<=" | ">=", true) => (Code::JLe, a, b),
+                    ("<=" | ">=", false) => (Code::JLt, b, a),
+                    ("=", true) | ("!=", false) => (Code::JEq, a, b),
+                    _ => (Code::JNe, a, b),
+                };
+                (vec![self.emit(pos, Op::new(code, a, b, 0))?], fact)
+            }
+            Some(("not", args)) => {
+                let [x] = args else { return err(pos, "not needs one operand") };
+                let (jumps, fact) = self.branch(x, !when)?;
+                (jumps, fact.not())
+            }
+            Some((op @ ("and" | "or"), args)) => {
+                let Some((last, init)) = args.split_last() else {
+                    return err(pos, format!("{op} needs operands"));
+                };
+                // The value that decides the whole form early.
+                let stop = op == "or";
+                let before = self.state();
+                let mut early = Vec::new();
+                let mut conds = Vec::new();
+                // Later operands only run when no earlier one decided, so what
+                // they teach us holds only then.
+                let mut learned = Vec::new();
+                for x in init {
+                    let (jumps, fact) = self.branch(x, stop)?;
+                    early.extend(jumps);
+                    learned.push(self.facts.len());
+                    self.facts.push(if stop { fact.not() } else { fact.clone() });
+                    conds.push(fact);
+                    self.narrow(x, !stop);
+                }
+                let (mut out, fact) = self.branch(last, when)?;
+                conds.push(fact);
+                self.restore(&before);
+                for at in learned.into_iter().rev() {
+                    let rest = self.facts.split_off(at + 1);
+                    let reached = self.facts.pop().unwrap_or(Fact::And(vec![]));
+                    if !rest.is_empty() {
+                        self.facts.push(Fact::Or(vec![reached.not(), Fact::And(rest)]));
+                    }
+                }
+                if when == stop {
+                    out.extend(early);
+                } else {
+                    self.land(early);
+                }
+                (out, if stop { Fact::Or(conds) } else { Fact::And(conds) })
+            }
+            _ => {
+                let Val { ty, reg, term } = self.expr(e, None)?;
+                if !matches!(ty, Ty::Bool | Ty::Never) {
+                    return err(pos, format!("a condition must be bool, found {ty}"));
+                }
+                let code = if when { Code::Jnz } else { Code::Jz };
+                (vec![self.emit(pos, Op::new(code, reg, 0, 0))?], is_true(&term))
+            }
+        };
+        self.next = mark;
+        Ok(out)
+    }
+
+    /// Learns from `e` having evaluated to `truth`. Returns false when that is
+    /// impossible, which makes the guarded code unreachable.
+    fn narrow(&mut self, e: &Expr, truth: bool) -> bool {
+        if let Some(s @ ("true" | "false")) = e.sym() {
+            return (s == "true") == truth;
+        }
+        let (op, a, b) = match e.form() {
+            Some(("not", [x])) => return self.narrow(x, !truth),
+            Some(("and", xs)) if truth || xs.len() == 1 => {
+                return xs.iter().all(|x| self.narrow(x, truth));
+            }
+            Some(("or", xs)) if !truth || xs.len() == 1 => {
+                return xs.iter().all(|x| self.narrow(x, truth));
+            }
+            Some((op, [a, b])) => (op, a, b),
+            _ => return true,
+        };
+        let (op, a, b) = match (op, truth) {
+            ("<", true) | (">=", false) => ("<", a, b),
+            (">", true) | ("<=", false) => ("<", b, a),
+            ("<=", true) | (">", false) => ("<=", a, b),
+            (">=", true) | ("<", false) => ("<=", b, a),
+            ("=", true) | ("!=", false) => ("=", a, b),
+            ("!=", true) | ("=", false) => ("!=", a, b),
+            _ => return true,
+        };
+        let (Some(x), Some(y)) = (self.known(a), self.known(b)) else { return true };
+        let (x2, y2) = match op {
+            "=" => (x.meet(y), y.meet(x)),
+            "!=" => (
+                if y.lo == y.hi { x.without(y.lo) } else { Some(x) },
+                if x.lo == x.hi { y.without(x.lo) } else { Some(y) },
+            ),
+            _ => {
+                let gap = (op == "<") as i128;
+                (x.meet(Range::new(MIN, y.hi - gap)), y.meet(Range::new(x.lo + gap, MAX)))
+            }
+        };
+        let (Some(x2), Some(y2)) = (x2, y2) else { return false };
+        for (e, r) in [(a, x2), (b, y2)] {
+            if let Some(i) = e.sym().and_then(|s| self.var(s)) {
+                self.vars[i].now = Ty::Int(r);
+            }
+        }
+        true
+    }
+
+    /// Range of a literal or an integer variable.
+    fn known(&self, e: &Expr) -> Option<Range> {
+        match &e.node {
+            Node::Int(n) => Some(Range::new(*n as i128, *n as i128)),
+            Node::Sym(s) => match self.vars[self.var(s)?].now {
+                Ty::Int(r) => Some(r),
+                _ => None,
+            },
+            Node::List(_) => None,
+        }
+    }
+
+    fn if_(&mut self, pos: Pos, args: &[Expr], dst: Option<u16>) -> Result<Val, Error> {
+        let (cond, yes, no) = match args {
+            [c, y] => (c, y, None),
+            [c, y, n] => (c, y, Some(n)),
+            _ => return err(pos, "expected (if condition then else)"),
+        };
+        let d = self.dst(pos, dst)?;
+        let mark = self.next;
+        let (to_else, fact) = self.branch(cond, false)?;
+        let before = self.state();
+        let base = self.facts.len();
+        // For each path that completes: its value, variables and facts.
+        let mut paths: Vec<(Val, State, Vec<Fact>)> = Vec::new();
+        let mut exit = Vec::new();
+        if self.narrow(cond, true) {
+            self.facts.push(fact.clone());
+            let v = self.expr(yes, Some(d))?;
+            self.next = mark;
+            let facts = self.facts.split_off(base);
+            if v.ty != Ty::Never {
+                paths.push((v, self.state(), facts));
+            }
+            if no.is_some() {
+                exit.push(self.emit(pos, Op::new(Code::Jmp, 0, 0, 0))?);
+            }
+        }
+        self.land(to_else);
+        self.restore(&before);
+        if self.narrow(cond, false) {
+            self.facts.push(fact.not());
+            let v = match no {
+                Some(e) => self.expr(e, Some(d))?,
+                None => Self::nil(d),
+            };
+            self.next = mark;
+            let facts = self.facts.split_off(base);
+            if v.ty != Ty::Never {
+                paths.push((v, self.state(), facts));
+            }
+        }
+        self.land(exit);
+        let Some((b, after, mut fb)) = paths.pop() else { return Ok(Self::never(d)) };
+        self.restore(&after);
+        let Some((a, state, mut fa)) = paths.pop() else {
+            self.facts.extend(fb);
+            return Ok(b);
+        };
+        // Both paths complete: either one's facts hold, and whatever differs
+        // becomes a new unknown equal to one side or the other.
+        let mut either = |g: &mut Self, x: &Lin, y: &Lin| {
+            if x == y {
+                return x.clone();
+            }
+            g.syms += 1;
+            let t = Lin::sym(g.syms);
+            fa.push(Fact::eq(&t, x));
+            fb.push(Fact::eq(&t, y));
+            t
+        };
+        for (i, (ty, term)) in state.iter().enumerate() {
+            let old = self.vars[i].term.clone();
+            self.vars[i].term = either(self, term, &old);
+            self.vars[i].now = self.vars[i].now.hull(*ty).unwrap_or(*ty);
+        }
+        let v = if no.is_none() {
+            Self::nil(d)
+        } else {
+            let Some(ty) = a.ty.hull(b.ty) else {
+                return err(pos, format!("branches have different types: {} and {}", a.ty, b.ty));
+            };
+            Val { ty, reg: d, term: either(self, &a.term, &b.term) }
+        };
+        self.facts.push(Fact::Or(vec![Fact::And(fa), Fact::And(fb)]));
+        Ok(v)
+    }
+
+    /// `(let (type:x init  y init ..) body ..)`; only typed names can be set.
+    fn let_(&mut self, pos: Pos, args: &[Expr], dst: Option<u16>) -> Result<Val, Error> {
+        let Some((binds, body)) = args.split_first() else {
+            return err(pos, "expected (let (name value ..) body ..)");
+        };
+        let Some(binds) = binds.list().filter(|b| b.len() % 2 == 0) else {
+            return err(binds.pos, "expected pairs: (let (name value ..) body ..)");
+        };
+        let d = self.dst(pos, dst)?;
+        let (mark, scope) = (self.next, self.vars.len());
+        for pair in binds.as_chunks::<2>().0 {
+            let [target, init] = pair;
+            let (name, decl) = match target.sym() {
+                Some(s) if s.contains(':') => param(target).map(|(n, t)| (n, Some(t)))?,
+                Some(s) => (check_name(target.pos, s)?, None),
+                None => return err(target.pos, "expected a name"),
+            };
+            let reg = self.alloc(pos)?;
+            let v = self.expr(init, Some(reg))?;
+            self.next = reg + 1;
+            if v.ty == Ty::Nil {
+                return err(init.pos, "this expression has no value");
+            }
+            let now = self.fits(init.pos, &v, decl.unwrap_or(v.ty), &name)?;
+            self.vars.push(Var { name, reg, decl, now, term: v.term });
+        }
+        let v = self.body(pos, body, Some(d))?;
+        self.vars.truncate(scope);
+        self.next = mark;
+        Ok(v)
+    }
+
+    /// Checks that a value fits a type and returns what is then known of it.
+    fn fits(&self, pos: Pos, v: &Val, want: Ty, name: &str) -> Result<Ty, Error> {
+        let ty = v.ty;
+        if ty.within(want) {
+            return Ok(ty);
+        }
+        if let (Ty::Int(a), Ty::Int(b)) = (ty, want) {
+            if self.proves(&inside(&v.term, b), EFFORT) {
+                return Ok(Ty::Int(a.meet(b).unwrap_or(b)));
+            }
+        }
+        let hint = match (ty, want) {
+            (Ty::Int(_), Ty::Int(_)) => {
+                let t = want.vm();
+                format!(". Use (check:{t} ..) or (clamp:{t} ..), or test the value first")
+            }
+            _ => String::new(),
+        };
+        err(pos, format!("{name} is {want}, but this value can be {ty}{hint}"))
+    }
+
+    fn set(&mut self, pos: Pos, args: &[Expr]) -> Result<Val, Error> {
+        let [target, value] = args else { return err(pos, "expected (set name value)") };
+        let Some(i) = target.sym().and_then(|s| self.var(s)) else {
+            return err(target.pos, "set needs the name of a variable");
+        };
+        no_assignment(std::slice::from_ref(value))?;
+        let (reg, name) = (self.vars[i].reg, self.vars[i].name.clone());
+        let Some(decl) = self.vars[i].decl else {
+            return err(
+                target.pos,
+                format!("{name} is constant; declare it with a type in let to make it settable"),
+            );
+        };
+        let v = self.expr(value, Some(reg))?;
+        self.vars[i].now = self.fits(value.pos, &v, decl, &name)?;
+        self.vars[i].term = v.term;
+        Ok(if v.ty == Ty::Never { Self::never(reg) } else { Self::nil(reg) })
+    }
+
+    /// `(while condition (invariant c) .. body ..)`
+    fn while_(&mut self, pos: Pos, args: &[Expr]) -> Result<Val, Error> {
+        let Some((cond, body)) = args.split_first().filter(|(_, b)| !b.is_empty()) else {
+            return err(pos, "expected (while condition body ..)");
+        };
+        let (invs, body) = invariants(body);
+        for e in &invs {
+            self.must(e.pos, e, "invariant before the loop")?;
+        }
+        self.forget(body);
+        for e in &invs {
+            self.assume(e)?;
+        }
+        let mark = self.next;
+        let top = self.code.len() as u16;
+        let (exit, fact) = self.branch(cond, false)?;
+        let before = self.state();
+        let base = self.facts.len();
+        if self.narrow(cond, true) {
+            self.facts.push(fact.clone());
+            if self.body(pos, body, None)?.ty != Ty::Never {
+                for e in &invs {
+                    self.must(e.pos, e, "invariant after an iteration")?;
+                }
+            }
+            self.emit(pos, Op::new(Code::Back, top, 0, 0))?;
+        }
+        self.next = mark;
+        self.land(exit);
+        self.facts.truncate(base);
+        self.facts.push(fact.not());
+        self.restore(&before);
+        let reg = mark.min(self.nregs - 1);
+        Ok(if self.narrow(cond, false) { Self::nil(reg) } else { Self::never(reg) })
+    }
+
+    /// `(for i from to (invariant c) .. body ..)`, `to` excluded; both ends are
+    /// evaluated once. Invariants hold for i = from, .., to.
+    fn for_(&mut self, pos: Pos, args: &[Expr]) -> Result<Val, Error> {
+        let [name, from, to, body @ ..] = args else {
+            return err(pos, "expected (for i from to body ..)");
+        };
+        let Some(s) = name.sym() else { return err(name.pos, "expected a name") };
+        let s = check_name(name.pos, s)?;
+        no_assignment(&args[1..3])?;
+        let (invs, body) = invariants(body);
+        let mark = self.next;
+        let i = self.alloc(pos)?;
+        let end = self.alloc(pos)?;
+        let (ra, _, a) = self.int(from, false, Some(i))?;
+        self.next = end + 1;
+        let (rb, _, b) = self.int(to, false, Some(end))?;
+        self.next = mark;
+        let (Some(ra), Some(rb)) = (ra, rb) else { return Ok(Self::never(i)) };
+        if ra.lo >= rb.hi {
+            return Ok(Self::nil(i)); // never runs
+        }
+        self.next = end + 1;
+        let var = |r: Range, term: Lin| {
+            Var { name: s.clone(), reg: i, decl: None, now: Ty::Int(r), term }
+        };
+        self.vars.push(var(ra, a.clone()));
+        for e in &invs {
+            self.must(e.pos, e, "invariant before the loop")?;
+        }
+        self.vars.pop();
+        self.forget(body);
+        let before = self.state();
+        let base = self.facts.len();
+
+        let exit = self.emit(pos, Op::new(Code::JLe, end, i, 0))?;
+        let top = self.code.len() as u16;
+        let range = Range::new(ra.lo, rb.hi - 1);
+        let at = self.fresh(Ty::Int(range));
+        self.facts.extend([Fact::le(&a, &at), Fact::lt(&at, &b)]);
+        self.vars.push(var(range, at.clone()));
+        for e in &invs {
+            self.assume(e)?;
+        }
+        if self.body(pos, body, None)?.ty != Ty::Never {
+            let next = at.plus(&Lin::num(1), 1).unwrap_or_default();
+            self.vars.pop();
+            self.vars.push(var(Range::new(ra.lo + 1, rb.hi), next));
+            for e in &invs {
+                self.must(e.pos, e, "invariant after an iteration")?;
+            }
+        }
+        self.vars.pop();
+        self.emit(pos, Op::new(Code::ForLoop, i, end, top))?;
+        self.land(vec![exit]);
+
+        self.facts.truncate(base);
+        self.restore(&before);
+        // The loop ends with i = max(from, to).
+        let last = Range::new(ra.lo.max(rb.lo), ra.hi.max(rb.hi));
+        let at = self.fresh(Ty::Int(last));
+        self.facts.extend([Fact::le(&a, &at), Fact::le(&b, &at)]);
+        self.facts.push(Fact::Or(vec![Fact::eq(&at, &a), Fact::eq(&at, &b)]));
+        self.vars.push(var(last, at));
+        for e in &invs {
+            self.assume(e)?;
+        }
+        self.vars.pop();
+        self.next = mark;
+        Ok(Self::nil(i))
+    }
+
+    /// `(wrap:intN x)`, `(clamp:TYPE x)`, `(check:TYPE x)`
+    fn convert(
+        &mut self, pos: Pos, head: &str, args: &[Expr], dst: Option<u16>,
+    ) -> Result<Val, Error> {
+        let (kind, ty) = head.split_once(':').unwrap_or((head, ""));
+        if !matches!(kind, "wrap" | "clamp" | "check") {
+            return err(pos, format!("unknown form {head}"));
+        }
+        let Ty::Int(to) = Ty::parse(ty).or_else(|m| err(pos, m))? else {
+            return err(pos, format!("{kind} needs an integer type"));
+        };
+        let [x] = args else { return err(pos, format!("{kind} needs one operand")) };
+        no_assignment(args)?;
+        let mark = self.next;
+        let (from, r, t) = self.int(x, kind == "wrap", dst)?;
+        self.next = mark;
+        let d = self.dst(pos, dst)?;
+        let Some(from) = from else { return Ok(Self::never(d)) };
+        let fits = from.within(to) || self.proves(&inside(&t, to), QUICK);
+        let (op, now) = if fits {
+            (Op::new(Code::Mov, d, r, 0), from.meet(to).unwrap_or(to))
+        } else if kind == "wrap" {
+            let bits = to.bits();
+            let op = if to == Range::new(-(1 << (bits - 1)), (1 << (bits - 1)) - 1) {
+                Op::new(Code::WrapS, d, r, bits as u16)
+            } else if to.lo == 0 && to.hi == (1 << (bits - 1)) - 1 {
+                Op::new(Code::WrapU, d, r, bits as u16 - 1)
+            } else {
+                return err(pos, "wrap needs intN or uintN");
+            };
+            (op, to)
+        } else if kind == "clamp" {
+            let now = Range::new(from.lo.clamp(to.lo, to.hi), from.hi.clamp(to.lo, to.hi));
+            (Op::new(Code::Clamp, d, r, self.range_index(pos, to)?), now)
+        } else {
+            let Some(now) = from.meet(to) else {
+                return err(pos, format!("this check always fails: the value is {}", Ty::Int(from)));
+            };
+            (Op::new(Code::Check, d, r, self.range_index(pos, to)?), now)
+        };
+        if op.code != Code::Mov || d != r {
+            self.emit(pos, op)?;
+        }
+        let same = |x: &Lin| Fact::And(vec![inside(&t, to), Fact::eq(x, &t)]);
+        let (low, high) = (Lin::num(to.lo), Lin::num(to.hi));
+        let term = if fits {
+            t
+        } else if kind == "check" {
+            self.facts.push(inside(&t, to));
+            t
+        } else {
+            let x = self.fresh(Ty::Int(now));
+            let mut below = vec![Fact::lt(&t, &low)];
+            let mut above = vec![Fact::lt(&high, &t)];
+            if kind == "clamp" {
+                below.push(Fact::eq(&x, &low));
+                above.push(Fact::eq(&x, &high));
+            }
+            self.facts.push(Fact::Or(vec![same(&x), Fact::And(below), Fact::And(above)]));
+            x
+        };
+        Ok(Val { ty: Ty::Int(now), reg: d, term })
+    }
+
+    fn call(
+        &mut self, pos: Pos, name: &str, args: &[Expr], dst: Option<u16>,
+    ) -> Result<Val, Error> {
+        let find = |ds: &[Def]| ds.iter().position(|d| d.name == name);
+        let (fns, hosts) = (self.fns, self.hosts);
+        let (code, i, f) = match (find(fns), find(hosts)) {
+            (Some(i), _) => (Code::Call, i, &fns[i]),
+            (_, Some(i)) => (Code::Host, i, &hosts[i]),
+            _ => return err(pos, format!("unknown function {name}")),
+        };
+        if args.len() != f.params.len() {
+            let n = f.params.len();
+            return err(pos, format!("{name} takes {n} arguments, got {}", args.len()));
+        }
+        if i > u16::MAX as usize {
+            return err(pos, "too many functions");
+        }
+        no_assignment(args)?;
+        let mark = self.next;
+        let base = self.alloc(pos)?;
+        let mut dead = false;
+        let mut env = Vec::new();
+        for (k, (x, (p, want))) in args.iter().zip(&f.params).enumerate() {
+            let r = if k == 0 { base } else { self.alloc(pos)? };
+            let v = self.expr(x, Some(r))?;
+            self.next = r + 1;
+            dead |= v.ty == Ty::Never;
+            let now = self.fits(x.pos, &v, *want, p)?;
+            env.push(Var { name: p.clone(), reg: r, decl: None, now, term: v.term });
+        }
+        self.emit(pos, Op::new(code, i as u16, base, 0))?;
+        self.next = mark;
+        let d = self.dst(pos, dst)?;
+        if d != base {
+            self.emit(pos, Op::new(Code::Mov, d, base, 0))?;
+        }
+        if dead {
+            return Ok(Self::never(d));
+        }
+        // The contract talks about the callee's names.
+        let vars = std::mem::replace(&mut self.vars, env);
+        for e in &f.requires {
+            self.must(pos, e, &format!("{name} requires"))?;
+        }
+        let ret = f.ret.get();
+        if ret == Ty::Never {
+            self.vars = vars;
+            return Ok(Self::never(d));
+        }
+        let mut v = Val { ty: ret, reg: d, term: self.fresh(ret) };
+        if v.ty != Ty::Nil {
+            let var = Var { name: "result".into(), reg: d, decl: None, now: v.ty, term: v.term.clone() };
+            self.vars.push(var);
+        }
+        for e in &f.ensures {
+            self.assume(e)?;
+        }
+        if v.ty != Ty::Nil {
+            v.ty = self.vars[self.vars.len() - 1].now;
+        }
+        self.vars = vars;
+        Ok(v)
+    }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "tvm"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+truevm = { path = "../truevm" }
+truelisp = { path = "../truelisp" }

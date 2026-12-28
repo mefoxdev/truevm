@@ -1,0 +1,18 @@
+[package]
+name = "truevm-capi"
+version = "0.0.1"
+edition = "2021"
+
+# Builds libtvm.a and libtvm.so.
+[lib]
+name = "tvm"
+crate-type = ["staticlib", "cdylib"]
+
+[features]
+default = ["compiler"]
+# tvm_compile. Without it the library only runs ready bytecode.
+compiler = ["dep:truelisp"]
+
+[dependencies]
+truevm = { path = "../truevm" }
+truelisp = { path = "../truelisp", optional = true }

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/truevm", "crates/truelisp", "crates/tvm", "crates/truevm-capi"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Tests keep overflow and bounds checks but run several times faster.
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,14 @@
+//! TrueVM: a small register VM for untrusted code.
+//!
+//! The VM never trusts the compiler. A module can only be run after
+//! `verify` accepts it, and values are re-checked wherever they cross
+//! the host boundary.
+#![forbid(unsafe_code)]
+
+mod bytecode;
+mod interp;
+mod verify;
+
+pub use bytecode::{Code, DecodeError, Func, Module, Op, Sig, Type};
+pub use interp::{Host, Instance, Limits, LinkError, Trap};
+pub use verify::{verify, VerifyError};

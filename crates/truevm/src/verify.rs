@@ -1,0 +1,94 @@
+use crate::bytecode::{Code, Module, Type};
+use std::fmt;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifyError {
+    pub func: String,
+    pub pc: usize,
+    pub msg: &'static str,
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "rejected bytecode: {} at {}:{}", self.msg, self.func, self.pc)
+    }
+}
+
+/// Checks that running the module cannot index out of bounds or loop without
+/// paying fuel. Only `Back` and `ForLoop` may jump backwards; both charge fuel.
+pub fn verify(m: &Module) -> Result<(), VerifyError> {
+    let top = |msg| VerifyError { func: "<module>".into(), pc: 0, msg };
+    if m.ranges.iter().any(|(lo, hi)| lo > hi) {
+        return Err(top("empty range"));
+    }
+    for s in m.hosts.iter().chain(m.funcs.iter().map(|f| &f.sig)) {
+        for t in s.params.iter().chain([&s.ret]) {
+            if matches!(t, Type::Int { lo, hi } if lo > hi) {
+                return Err(top("empty integer type"));
+            }
+        }
+    }
+    for f in &m.funcs {
+        let len = f.code.len();
+        let bad = |pc, msg| Err(VerifyError { func: f.sig.name.clone(), pc, msg });
+        if f.nregs == 0 || f.sig.params.len() > f.nregs as usize {
+            return bad(0, "too few registers for the arguments");
+        }
+        if len > u16::MAX as usize {
+            return bad(0, "function too long");
+        }
+        if let Some(g) = f.guard {
+            match m.funcs.get(g as usize) {
+                Some(g) if g.sig.params == f.sig.params && g.sig.ret == Type::Bool => {}
+                _ => return bad(0, "guard does not match the function"),
+            }
+        }
+        match f.code.last() {
+            Some(op) if matches!(op.code, Code::Ret | Code::Jmp | Code::Back) => {}
+            _ => return bad(len, "control can fall off the end"),
+        }
+        for (pc, op) in f.code.iter().enumerate() {
+            let reg = |r: u16| r < f.nregs;
+            let fwd = |t: u16| (t as usize) > pc && (t as usize) < len;
+            let back = |t: u16| (t as usize) <= pc;
+            let window = |s: &crate::Sig| {
+                reg(op.b) && op.b as usize + s.params.len() <= f.nregs as usize
+            };
+            use Code::*;
+            let ok = match op.code {
+                // a = dst, b:c = immediate
+                LdI => reg(op.a),
+                // a = dst, b = constant index
+                LdK => reg(op.a) && (op.b as usize) < m.consts.len(),
+                // a = dst, b = src (AddI: c = signed immediate)
+                Mov | AddI => reg(op.a) && reg(op.b),
+                // a = dst, b and c = operands
+                Add | Sub | Mul | Div | Rem | Lt | Le | Eq | Ne => {
+                    reg(op.a) && reg(op.b) && reg(op.c)
+                }
+                // a = target
+                Jmp => fwd(op.a),
+                Back => back(op.a),
+                // a = condition, b = target
+                Jz | Jnz => reg(op.a) && fwd(op.b),
+                // a and b = operands, c = target
+                JLt | JLe | JEq | JNe => reg(op.a) && reg(op.b) && fwd(op.c),
+                ForLoop => reg(op.a) && reg(op.b) && back(op.c) && pc + 1 < len,
+                // a = dst, b = src, c = bit width
+                WrapS | WrapU => reg(op.a) && reg(op.b) && (1..=63).contains(&op.c),
+                // a = dst, b = src, c = range index
+                Clamp | Check => {
+                    reg(op.a) && reg(op.b) && (op.c as usize) < m.ranges.len()
+                }
+                // a = callee, b = first argument, also receives the result
+                Call => m.funcs.get(op.a as usize).is_some_and(|g| window(&g.sig)),
+                Host => m.hosts.get(op.a as usize).is_some_and(window),
+                Ret => reg(op.a),
+            };
+            if !ok {
+                return bad(pc, "invalid operand");
+            }
+        }
+    }
+    Ok(())
+}
