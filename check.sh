@@ -22,8 +22,6 @@ part rust "cargo test --workspace -q"
 part clippy "cargo clippy --workspace --all-targets -q --target-dir target/clippy -- -D warnings"
 part c-api "clang $warn -g -fsanitize=address,undefined -I$include crates/truevm-capi/tests/capi.c $libs -o $out/capi && $out/capi"
 part go "cd bindings/go && test -z \"\$(gofmt -l .)\" && go vet ./... && go test -race -ldflags '$relink' ./..."
-# The `ci` tag swaps Fyne's OpenGL driver for an off-screen one.
-part truelab "cd apps/truelab && test -z \"\$(gofmt -l .)\" && go vet -tags ci ./... && go test -race -tags ci -ldflags '$relink' ./..."
 part price "
     clang $warn -I$include examples/embed/main.c $libs -o $out/price && $out/price > $out/c.txt &&
     python3 examples/embed/main.py > $out/python.txt &&

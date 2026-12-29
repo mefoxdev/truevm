@@ -6,9 +6,9 @@ const SOURCES: &[&str] = &[
     include_str!("../../../examples/mod.tl"),
     include_str!("../../../examples/arrays.tl"),
     include_str!("../../../bench/bench.tl"),
-    include_str!("../../../apps/truelab/lab/scripts/ball.tl"),
-    include_str!("../../../apps/truelab/lab/scripts/life.tl"),
-    include_str!("../../../apps/truelab/lab/scripts/plasma.tl"),
+    include_str!("scripts/ball.tl"),
+    include_str!("scripts/life.tl"),
+    include_str!("scripts/plasma.tl"),
 ];
 
 fn tokens(src: &str) -> Vec<String> {

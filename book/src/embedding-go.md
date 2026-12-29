@@ -74,12 +74,7 @@ go run ./examples/price
 ## Ошибки
 
 Все ошибки пакета имеют тип `*truevm.Error`. Вид ошибки узнают через `errors.Is`:
-
-<!-- file: apps/truelab/ui/ui.go -->
-```go
-	case errors.Is(err, truevm.OutOfFuel):
-		what = "Кончилось топливо"
-```
+например, `errors.Is(err, truevm.OutOfFuel)` означает, что кончилось топливо.
 
 Ошибка, которую вернула ваша функция, не теряется: `errors.Is(err, errNoItem)` находит её
 сквозь скрипт. Паника в вашей функции тоже дойдёт до того, кто вызвал `Call`.

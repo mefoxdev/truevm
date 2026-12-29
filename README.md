@@ -7,7 +7,6 @@
 
 - **[TrueLispBook](book/src/SUMMARY.md)** — учебник: язык, контракты, встраивание
 - [Справочник по языку](book/src/reference.md)
-- [TrueLab](book/src/truelab.md) — программа на Go и Fyne со встроенной TrueVM
 
 ```
 cargo build --release
@@ -21,7 +20,6 @@ target/release/tvm '(fn:add int12:a int12:b (+ a b)) (add 2047 2047)'
 | `crates/truevm-capi` | C API: `libtvm.a`, `libtvm.so`, `truevm.h` |
 | `crates/tvm` | программа `tvm` и тест книги |
 | `bindings/go` | пакет для Go |
-| `apps/truelab` | TrueLab |
 | `examples/embed` | две задачи на C и Python: вызов функции и массив от хоста; на Rust и Go они рядом с крейтом и пакетом |
 | `book` | TrueLispBook в формате mdBook |
 
