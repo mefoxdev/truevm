@@ -1,4 +1,4 @@
-use crate::bytecode::{ArrayRef, Code, Elem, Module, Type, NO_HOST_ARRAYS};
+use crate::bytecode::{ArrayRef, Code, Elem, Module, Type, NO_HOST_RETURN};
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,7 +22,6 @@ pub fn verify(m: &Module) -> Result<(), VerifyError> {
     if m.ranges.iter().any(|(lo, hi)| lo > hi) {
         return Err(top("empty range"));
     }
-    let array = |t: &Type| matches!(t, Type::Array { .. });
     for s in m.hosts.iter().chain(m.funcs.iter().map(|f| &f.sig)) {
         for t in s.params.iter().chain([&s.ret]) {
             if let Type::Int { lo, hi } | Type::Array { of: Elem::Int { lo, hi }, .. } = t {
@@ -31,13 +30,9 @@ pub fn verify(m: &Module) -> Result<(), VerifyError> {
                 }
             }
         }
-        // An array lives in the frame that made it.
-        if array(&s.ret) {
-            return Err(top("a function cannot return an array"));
-        }
     }
-    if m.hosts.iter().flat_map(|s| &s.params).any(array) {
-        return Err(top(NO_HOST_ARRAYS));
+    if m.hosts.iter().any(|s| matches!(s.ret, Type::Array { .. })) {
+        return Err(top(NO_HOST_RETURN));
     }
     for f in &m.funcs {
         let len = f.code.len();
@@ -111,6 +106,26 @@ pub fn verify(m: &Module) -> Result<(), VerifyError> {
                 Store => reg(op.a) && reg(op.b) && reg(op.c),
                 // a = dst, b = array
                 Len => reg(op.a) && reg(op.b),
+                // a = array to change, b = array to copy, of the same length
+                Copy => reg(op.a) && reg(op.b),
+                // a = dst, b = array, c = first of two registers: from and to
+                Slice => reg(op.a) && reg(op.b) && (op.c as usize) + 1 < f.nregs as usize,
+                // a = dst, b and c = arrays
+                Same => reg(op.a) && reg(op.b) && reg(op.c),
+                // a = dst, b = first element (Join: first array to put together),
+                // c = constant index of the layout, whose length says how many
+                Pack | Join => {
+                    let layout = m.consts.get(op.c as usize).map(|&c| ArrayRef(c));
+                    reg(op.a) && layout.is_some_and(|l| {
+                        l.is_layout() && op.b as usize + l.len() as usize <= f.nregs as usize
+                    })
+                }
+                // a = dst, b = number to write in decimal
+                Digits => reg(op.a) && reg(op.b),
+                // a = how far the arena has grown
+                Mark | Release => reg(op.a),
+                // a = array to keep, also dst; b = mark to go back to
+                Keep => reg(op.a) && reg(op.b),
             };
             if !ok {
                 return bad(pc, "invalid operand");

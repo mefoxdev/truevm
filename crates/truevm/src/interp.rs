@@ -1,5 +1,6 @@
-use crate::bytecode::{ArrayRef, Code, Module, Op, Sig, Type};
-use crate::lend::{check_out, copy_in, copy_out, Arg};
+use crate::arena::{assign, same, Arena};
+use crate::bytecode::{ArrayRef, Code, Elem, Module, Op, Sig, Type};
+use crate::lend::{check_out, copy_in, copy_out, Arg, Value, View};
 use crate::verify::{verify, VerifyError};
 use std::fmt;
 
@@ -66,7 +67,15 @@ impl fmt::Display for LinkError {
     }
 }
 
-type HostFn = Box<dyn FnMut(&[i64]) -> Result<i64, String>>;
+type Answer = Result<i64, String>;
+
+type WithNumbers = dyn FnMut(&[i64]) -> Answer;
+type WithValues = dyn FnMut(&[Value]) -> Answer;
+
+enum HostFn {
+    Numbers(Box<WithNumbers>),
+    Values(Box<WithValues>),
+}
 
 /// The complete set of things a module may do to the outside world.
 #[derive(Default)]
@@ -87,6 +96,17 @@ impl Host {
         Ok(self)
     }
 
+    /// `grant` for functions that take arrays or text: `nil:show str:text`. The
+    /// function can read them until it returns.
+    pub fn grant_with(
+        mut self,
+        sig: &str,
+        f: impl FnMut(&[Value]) -> Result<i64, String> + 'static,
+    ) -> Result<Host, String> {
+        self.add_with(sig, f)?;
+        Ok(self)
+    }
+
     /// `grant` for building a host in a loop.
     pub fn add(
         &mut self,
@@ -94,10 +114,26 @@ impl Host {
         f: impl FnMut(&[i64]) -> Result<i64, String> + 'static,
     ) -> Result<(), String> {
         let sig: Sig = sig.parse()?;
+        if sig.params.iter().any(|t| matches!(t, Type::Array { .. })) {
+            return Err(format!("{} takes an array, so it needs a function that can read one", sig.name));
+        }
+        self.push(sig, HostFn::Numbers(Box::new(f)))
+    }
+
+    /// `grant_with` for building a host in a loop.
+    pub fn add_with(
+        &mut self,
+        sig: &str,
+        f: impl FnMut(&[Value]) -> Result<i64, String> + 'static,
+    ) -> Result<(), String> {
+        self.push(sig.parse()?, HostFn::Values(Box::new(f)))
+    }
+
+    fn push(&mut self, sig: Sig, f: HostFn) -> Result<(), String> {
         if self.0.iter().any(|(s, _)| s.name == sig.name) {
             return Err(format!("{} is already granted", sig.name));
         }
-        self.0.push((sig, Box::new(f)));
+        self.0.push((sig, f));
         Ok(())
     }
 }
@@ -122,10 +158,16 @@ pub struct Instance {
     module: Module,
     hosts: Vec<HostFn>,
     limits: Limits,
+    /// From the bottom: constant arrays, arrays lent by the host, frames, free
+    /// space, the arena.
     stack: Vec<i64>,
-    /// How much of the stack was used: above it there are only zeros.
+    /// How far lent arrays and frames have reached in this call.
     top: usize,
+    arena: Arena,
     fuel_left: u64,
+    /// The array that the last call returned.
+    result: Vec<i64>,
+    result_of: Elem,
 }
 
 impl Instance {
@@ -144,9 +186,15 @@ impl Instance {
             }
             hosts.push(f);
         }
-        // References to arrays have 32 bits for a slot.
-        let slots = limits.stack.min(u32::MAX as usize);
-        Ok(Instance { module, hosts, limits, stack: vec![0; slots], top: 0, fuel_left: limits.fuel })
+        let mut stack = module.data.clone();
+        if stack.len() > ArrayRef::MAX_SLOTS {
+            return Err(LinkError::Verify(VerifyError { func: "<module>".into(), pc: 0, msg: "too much data" }));
+        }
+        stack.resize(stack.len().saturating_add(limits.stack).min(ArrayRef::MAX_SLOTS), 0);
+        Ok(Instance {
+            top: module.data.len(), arena: Arena::new(&stack), module, hosts, limits, stack,
+            fuel_left: limits.fuel, result: Vec::new(), result_of: Elem::Bool,
+        })
     }
 
     pub fn module(&self) -> &Module {
@@ -158,7 +206,13 @@ impl Instance {
         self.limits.fuel - self.fuel_left
     }
 
-    /// Calls a function by name. Bools are 0 and 1; a nil result is 0.
+    /// The array that the last call returned; empty if it returned anything else.
+    pub fn result(&self) -> View<'_> {
+        View::of_slots(self.result_of, &self.result)
+    }
+
+    /// Calls a function by name. Bools are 0 and 1; a nil result is 0. If the
+    /// function returns an array, this is its length, and `result` has the rest.
     pub fn call(&mut self, name: &str, args: &[i64]) -> Result<i64, Trap> {
         self.call_with(name, args.iter().map(|&v| Arg::Number(v)))
     }
@@ -171,6 +225,7 @@ impl Instance {
         &mut self, name: &str, args: impl IntoIterator<Item = Arg<'a>>,
     ) -> Result<i64, Trap> {
         self.fuel_left = self.limits.fuel;
+        self.result.clear();
         self.wipe(); // something is left only if a host function panicked
         let r = self.enter(name, args.into_iter().collect());
         self.wipe();
@@ -180,8 +235,10 @@ impl Instance {
     /// Nothing survives a call, not even for hand-made bytecode that reads
     /// registers it has never written.
     fn wipe(&mut self) {
-        self.stack[..self.top].fill(0);
-        self.top = 0;
+        let floor = self.module.data.len();
+        self.stack[floor..self.top].fill(0);
+        self.top = floor;
+        self.arena.wipe(&mut self.stack);
     }
 
     fn enter(&mut self, name: &str, mut args: Vec<Arg>) -> Result<i64, Trap> {
@@ -229,10 +286,16 @@ impl Instance {
             }
         }
         let mut v = self.run(id, &regs, base)?;
-        if ret == Type::Nil {
-            v = 0;
-        } else {
-            check_all(&[ret], &[v])?;
+        let mut array = None;
+        match ret {
+            Type::Nil => v = 0,
+            Type::Array { of, len } => {
+                array = Some(of);
+                let view = View::new(v, of, len, &self.stack)?;
+                self.result.extend(view.iter());
+                v = view.len() as i64;
+            }
+            _ => check_all(&[ret], &[v])?,
         }
         // First make sure that everything fits, then change the host's memory.
         let mut lent: Vec<_> = args
@@ -244,7 +307,11 @@ impl Instance {
                 _ => None,
             })
             .collect();
-        lent.iter().try_for_each(|(a, of, copy)| check_out(&***a, *of, *copy, &self.stack))?;
+        if let Err(trap) = lent.iter().try_for_each(|(a, of, copy)| check_out(&***a, *of, *copy, &self.stack)) {
+            self.result.clear();
+            return Err(trap);
+        }
+        self.result_of = array.unwrap_or(Elem::Bool);
         lent.iter_mut().for_each(|(a, _, copy)| copy_out(&mut ***a, *copy, &self.stack));
         Ok(v)
     }
@@ -253,10 +320,11 @@ impl Instance {
     fn run(&mut self, id: usize, args: &[i64], base: usize) -> Result<i64, Trap> {
         let m = &self.module;
         let end = base + m.funcs[id].nregs as usize;
-        if end > self.stack.len() {
+        if end > self.arena.low() {
             return Err(Trap::StackOverflow);
         }
         self.top = self.top.max(end);
+        let floor = m.data.len();
         self.stack[base..base + args.len()].copy_from_slice(args);
         let stack = &mut self.stack[..];
         let mut code: &[Op] = &m.funcs[id].code;
@@ -381,7 +449,7 @@ impl Instance {
                     }
                     // Rare: the stack has never been this deep in this call.
                     if end > self.top {
-                        if end > stack.len() {
+                        if end > self.arena.low() {
                             tri!(Err(Trap::StackOverflow));
                         }
                         self.top = end;
@@ -396,8 +464,17 @@ impl Instance {
                     let sig = &m.hosts[op.a as usize];
                     let base = fp + op.b as usize;
                     let args = &stack[base..base + sig.params.len()];
-                    tri!(check_all(&sig.params, args));
-                    let v = tri!(self.hosts[op.a as usize](args).map_err(Trap::Host));
+                    let answer = match &mut self.hosts[op.a as usize] {
+                        HostFn::Numbers(f) => {
+                            tri!(check_all(&sig.params, args));
+                            f(args)
+                        }
+                        HostFn::Values(f) => {
+                            burn!(elements(&sig.params, args));
+                            f(&tri!(values(&sig.params, args, stack)))
+                        }
+                    };
+                    let v = tri!(answer.map_err(Trap::Host));
                     tri!(check_all(&[sig.ret], &[v]));
                     stack[base] = v;
                 }
@@ -416,8 +493,8 @@ impl Instance {
                 Code::Fill => {
                     let (array, value) = (ArrayRef(r!(op.a)), r!(op.b));
                     burn!(array.slots());
-                    // Only below `top`: the rest would not be wiped.
-                    match array.all(&mut stack[..self.top]) {
+                    // Constants never change, and above `top` nothing is wiped.
+                    match array.all(&mut stack[floor..self.top], floor) {
                         Some(slots) => slots.fill(array.pattern(value)),
                         None => tri!(Err(Trap::OutOfRange { value: array.len() })),
                     }
@@ -431,11 +508,56 @@ impl Instance {
                 }
                 Code::Store => {
                     let (i, v) = (r!(op.b), r!(op.c));
-                    if ArrayRef(r!(op.a)).store(&mut stack[..self.top], i, v).is_none() {
+                    if ArrayRef(r!(op.a)).store(&mut stack[floor..self.top], floor, i, v).is_none() {
                         tri!(Err(Trap::OutOfRange { value: i }));
                     }
                 }
                 Code::Len => r!(op.a) = ArrayRef(r!(op.b)).len(),
+                Code::Copy => {
+                    let (to, from) = (ArrayRef(r!(op.a)), ArrayRef(r!(op.b)));
+                    burn!(from.len());
+                    tri!(assign(stack, from, to, floor, self.top));
+                }
+                Code::Slice => {
+                    let (from, to) = (r!(op.c), stack[fp + op.c as usize + 1]);
+                    r!(op.a) = match ArrayRef(r!(op.b)).slice(from, to) {
+                        Some(part) => part.0,
+                        None => tri!(Err(Trap::OutOfRange { value: to })),
+                    };
+                }
+                Code::Same => {
+                    let (a, b) = (ArrayRef(r!(op.b)), ArrayRef(r!(op.c)));
+                    let (equal, steps) = tri!(same(stack, a, b, fuel));
+                    burn!(steps);
+                    r!(op.a) = equal as i64;
+                }
+                Code::Pack => {
+                    let layout = ArrayRef(m.consts[op.c as usize]);
+                    let regs = fp + op.b as usize..fp + op.b as usize + layout.len() as usize;
+                    burn!(regs.len());
+                    r!(op.a) = tri!(self.arena.pack(stack, regs, layout, self.top)).0;
+                }
+                Code::Join => {
+                    let layout = ArrayRef(m.consts[op.c as usize]);
+                    let regs = fp + op.b as usize..fp + op.b as usize + layout.len() as usize;
+                    let len: i64 = stack[regs.clone()].iter().map(|&r| ArrayRef(r).len()).sum();
+                    burn!(len);
+                    r!(op.a) = tri!(self.arena.join(stack, regs, layout, len, self.top)).0;
+                }
+                Code::Digits => {
+                    let v = r!(op.b);
+                    r!(op.a) = tri!(self.arena.digits(stack, v, self.top)).0;
+                }
+                Code::Mark => r!(op.a) = self.arena.low() as i64,
+                Code::Release => {
+                    let mark = r!(op.a);
+                    tri!(self.arena.release(mark, stack.len()));
+                }
+                Code::Keep => {
+                    let (from, mark) = (ArrayRef(r!(op.a)), r!(op.b));
+                    burn!(from.len());
+                    r!(op.a) = tri!(self.arena.keep(stack, from, mark, floor, self.top)).0;
+                }
             }
         }
     }
@@ -446,4 +568,20 @@ fn check_all(types: &[Type], values: &[i64]) -> Result<(), Trap> {
         Some((_, &value)) => Err(Trap::OutOfRange { value }),
         None => Ok(()),
     }
+}
+
+/// How many elements the arrays among the arguments have.
+fn elements(types: &[Type], args: &[i64]) -> i64 {
+    let arrays = types.iter().zip(args).filter(|(t, _)| matches!(t, Type::Array { .. }));
+    arrays.map(|(_, &r)| ArrayRef(r).len()).sum()
+}
+
+/// Arguments for a host function, checked against its signature.
+#[inline(never)]
+fn values<'a>(types: &[Type], args: &[i64], stack: &'a [i64]) -> Result<Vec<Value<'a>>, Trap> {
+    let value = |(&t, &v): (&Type, &i64)| match t {
+        Type::Array { of, len } => View::new(v, of, len, stack).map(Value::Array),
+        _ => check_all(&[t], &[v]).map(|_| Value::Number(v)),
+    };
+    types.iter().zip(args).map(value).collect()
 }

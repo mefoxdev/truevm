@@ -29,12 +29,16 @@ part price "
     (cd bindings/go && go run -ldflags '$relink' ./examples/price) > $out/go.txt &&
     cmp $out/c.txt $out/python.txt && cmp $out/c.txt $out/rust.txt &&
     test \"\$(head -3 $out/c.txt)\" = \"\$(head -3 $out/go.txt)\""
-part poison "
-    clang $warn -I$include examples/embed/poison.c $libs -o $out/poison && $out/poison > $out/poison-c.txt &&
-    python3 examples/embed/poison.py > $out/poison-python.txt &&
-    target/release/examples/poison > $out/poison-rust.txt &&
-    (cd bindings/go && go run -ldflags '$relink' ./examples/poison) > $out/poison-go.txt &&
-    cmp $out/poison-c.txt $out/poison-python.txt && cmp $out/poison-c.txt $out/poison-rust.txt &&
-    cmp $out/poison-c.txt $out/poison-go.txt"
+same() { # same NAME: one example in four languages must print the same
+    part "$1" "
+        clang $warn -I$include examples/embed/$1.c $libs -o $out/$1 && $out/$1 > $out/$1-c.txt &&
+        python3 examples/embed/$1.py > $out/$1-python.txt &&
+        target/release/examples/$1 > $out/$1-rust.txt &&
+        (cd bindings/go && go run -ldflags '$relink' ./examples/$1) > $out/$1-go.txt &&
+        cmp $out/$1-c.txt $out/$1-python.txt && cmp $out/$1-c.txt $out/$1-rust.txt &&
+        cmp $out/$1-c.txt $out/$1-go.txt"
+}
+same poison
+same message
 wait
 test ! -e "$out/failed"

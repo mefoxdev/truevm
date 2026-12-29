@@ -5,6 +5,7 @@ const SOURCES: &[&str] = &[
     include_str!("../../../examples/contracts.tl"),
     include_str!("../../../examples/mod.tl"),
     include_str!("../../../examples/arrays.tl"),
+    include_str!("../../../examples/text.tl"),
     include_str!("../../../bench/bench.tl"),
     include_str!("scripts/ball.tl"),
     include_str!("scripts/life.tl"),
@@ -25,7 +26,7 @@ fn tokens(src: &str) -> Vec<String> {
 #[test]
 fn damaged_source_is_rejected_calmly() {
     let words: Vec<Vec<String>> = SOURCES.iter().map(|s| tokens(s)).collect();
-    let extra = ["9223372036854775807", "-9223372036854775808", "int64:x", "int[1..1]:y", "()", "%", "0"];
+    let extra = ["9223372036854775807", "-9223372036854775808", "int64:x", "int[1..1]:y", "()", "%", "0", "\"a b\"", "\"", "slice", "type:str", "type:uint8[]"];
     let (compiled, slowest) = std::thread::scope(|s| {
         let jobs: Vec<_> = (1..=6u64)
             .map(|n| {
@@ -98,7 +99,9 @@ fn hostile_source_cannot_stall_the_host() {
     let mut nested = "(g a)".to_string();
     (0..90).for_each(|_| nested = format!("(+ (g a) {nested})"));
     let nested = format!("(fn:g int8[1]:a (wrap:int1 (at a 0))) (fn:f int8[1]:a {})", nested.repeat(150));
-    for src in [hard.clone(), chain + "(fn:f1500 1)", ring, nested] {
+    // Text joined from thousands of pieces of unknown length.
+    let text = format!("(fn:t uint8:n str:s (type:str{}))", " n s".repeat(8000));
+    for src in [hard.clone(), chain + "(fn:f1500 1)", ring, nested, text] {
         let start = Instant::now();
         truelisp::compile(&src).unwrap();
         assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());

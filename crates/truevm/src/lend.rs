@@ -1,8 +1,11 @@
-//! Arrays the host lends to a script for one call.
+//! Arrays that cross the border between the host and a script.
 //!
-//! The script never sees the host's memory. Its copy lies at the bottom of the
-//! register stack, below every frame, and is erased when the call ends. The host
-//! gets the changes only if the whole call succeeded.
+//! The host lends its own for one call. The script never sees the host's memory:
+//! its copy lies at the bottom of the register stack, below every frame, and is
+//! erased when the call ends. The host gets the changes only if the whole call
+//! succeeded.
+//!
+//! The script's arrays the host can only look at, through a `View`.
 
 use crate::bytecode::{ArrayRef, Elem};
 use crate::interp::Trap;
@@ -90,6 +93,72 @@ impl<'a, T: Element> From<&'a mut Vec<T>> for Arg<'a> {
     }
 }
 
+/// What a function given to `Host::grant_with` receives.
+#[derive(Clone, Copy)]
+pub enum Value<'a> {
+    Number(i64),
+    Array(View<'a>),
+}
+
+/// A script's array, for the host to read. Every element has been checked against
+/// the type in the signature.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    array: ArrayRef,
+    of: Elem,
+    stack: &'a [i64],
+}
+
+impl<'a> View<'a> {
+    pub(crate) fn new(r: i64, of: Elem, len: Option<u32>, stack: &'a [i64]) -> Result<View<'a>, Trap> {
+        let view = View { array: ArrayRef(r), of, stack };
+        let n = view.array.len();
+        if len.is_some_and(|len| len as i64 != n) {
+            return Err(Trap::OutOfRange { value: n });
+        }
+        let (lo, hi) = of.range();
+        for i in 0..n {
+            let v = view.array.load(stack, i).ok_or(Trap::OutOfRange { value: i })?;
+            if v < lo || v > hi {
+                return Err(Trap::OutOfRange { value: v });
+            }
+        }
+        Ok(view)
+    }
+    /// A view of numbers the host already has.
+    pub(crate) fn of_slots(of: Elem, slots: &'a [i64]) -> View<'a> {
+        let whole = Elem::Int { lo: i64::MIN, hi: i64::MAX };
+        View { array: ArrayRef::layout(whole, slots.len() as u32), of, stack: slots }
+    }
+    pub fn len(&self) -> usize {
+        self.array.len() as usize
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// The smallest and the largest value the type of the elements allows.
+    pub fn range(&self) -> (i64, i64) {
+        self.of.range()
+    }
+    pub fn holds_bools(&self) -> bool {
+        self.of == Elem::Bool
+    }
+    pub fn iter(&self) -> impl Iterator<Item = i64> + 'a {
+        let (array, stack) = (self.array, self.stack);
+        (0..array.len()).map(move |i| array.load(stack, i).unwrap_or(0))
+    }
+    /// The elements, or None if one of them does not fit `T`.
+    pub fn to_vec<T: Element>(&self) -> Option<Vec<T>> {
+        let fits = |v: &i64| (T::RANGE.0..=T::RANGE.1).contains(v);
+        self.iter().map(|v| fits(&v).then(|| T::new(v))).collect()
+    }
+    /// The bytes as text. Scripts do not have to write valid UTF-8: whatever is
+    /// not becomes the replacement character.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.iter().map(|v| v as u8).collect::<Vec<_>>()).into_owned()
+    }
+}
+
 /// Elements move through a small buffer, this many at a time.
 const CHUNK: usize = 64;
 
@@ -118,7 +187,7 @@ pub(crate) fn copy_in(from: &dyn HostArray, of: Elem, copy: ArrayRef, stack: &mu
         from.read(first, &mut buf[..n]);
         inside(&buf[..n], of.range())?;
         for (k, &v) in buf[..n].iter().enumerate() {
-            copy.store(stack, (first + k) as i64, v);
+            copy.store(stack, 0, (first + k) as i64, v);
         }
     }
     Ok(())

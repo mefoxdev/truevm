@@ -6,11 +6,12 @@
 #![forbid(unsafe_code)]
 
 mod bytecode;
+mod arena;
 mod interp;
 mod lend;
 mod verify;
 
 pub use bytecode::{ArrayRef, Code, DecodeError, Elem, Func, Module, Op, Sig, Type};
-pub use lend::{Arg, Element, HostArray};
+pub use lend::{Arg, Element, HostArray, Value, View};
 pub use interp::{Host, Instance, Limits, LinkError, Trap};
 pub use verify::{verify, VerifyError};

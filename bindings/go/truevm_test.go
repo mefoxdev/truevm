@@ -69,7 +69,7 @@ func TestErrors(t *testing.T) {
 	defer m.Close()
 	_, err = m.New(nil, Limits{})
 	wantKind(t, err, LinkError, "did not grant x")
-	_, err = m.New(Host{"int:x": nil}, Limits{})
+	_, err = m.New(Host{"int:x": HostFunc(func([]int64) (int64, error) { return 0, nil })}, Limits{})
 	wantKind(t, err, BadArgument, "needs a size")
 
 	vm := instance(t, "(fn:f int8:a (requires (> a 0)) a) (fn:spin (while true 1)) (fn:first int8[2]:xs (at xs 0))", nil, Limits{Fuel: 1000})
@@ -228,5 +228,95 @@ func scale[T Element](t *testing.T, vm *Instance, xs, want []T) {
 	t.Helper()
 	if _, err := vm.CallWith("scale", Array(xs), Int(-3)); err != nil || !slices.Equal(xs, want) {
 		t.Fatalf("%T: %v %v, want %v", xs, err, xs, want)
+	}
+}
+
+func TestText(t *testing.T) {
+	var said []string
+	var kept []Value
+	show := func(args []Value) (int64, error) {
+		if args[0].String() == "bad" {
+			return 0, io.ErrUnexpectedEOF
+		}
+		said = append(said, args[0].String())
+		kept = append(kept, args[0])
+		return 0, nil
+	}
+	vm := instance(t, `(extern nil:show str:text) (extern int8:mix int8[]:a bool[2]:b uint33[]:c int16:d)
+		(fn:greet str:name uint16:hp (show (type:str "Привет, " name "! HP: " hp)) (show name))
+		(fn:name uint8:item (if (= item 0) "меч" (type:str "№" item)))
+		(fn:cut str:s (slice s 0 (check:int[0..3] (len s))))
+		(fn:mixed int16:x (mix (type:int8[] -1 5) (type:bool[] true false) (type:uint33[] 5000000000) x))
+		(fn:five 5)`,
+		Host{"nil:show str:text": show, "int8:mix int8[] bool[2] uint33[] int16": HostFuncWith(func(a []Value) (int64, error) {
+			if !slices.Equal(a[0].Ints(), []int64{-1, 5}) || !slices.Equal(a[1].Ints(), []int64{1, 0}) || a[2].String() != "[5000000000]" {
+				t.Error(a)
+			}
+			if a[3].Int() == 99 {
+				panic("on purpose")
+			}
+			return a[3].Int() + int64(a[0].Len()), nil
+		})}, Limits{})
+
+	name := "Фокс"
+	if _, err := vm.CallWith("greet", Text(name), Int(7)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vm.CallWith("greet", Text("\xff"), Int(0)); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"Привет, Фокс! HP: 7", "Фокс", "Привет, \xff! HP: 0", "\xff"}; !slices.Equal(said, want) {
+		t.Fatalf("%q", said)
+	}
+	if kept[0].String() != said[0] { // a Value outlives the call
+		t.Fatal(kept[0])
+	}
+	_, err := vm.CallWith("greet", Text("bad"), Int(1))
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !errors.Is(err, HostError) {
+		t.Fatal(err)
+	}
+
+	for item, want := range []string{"меч", "№1"} {
+		if n, err := vm.Call("name", int64(item)); err != nil || int(n) != len(want) || vm.Result().String() != want {
+			t.Fatal(n, err, vm.Result())
+		}
+	}
+	_, err = vm.CallWith("cut", Text("long"))
+	wantKind(t, err, OutOfRange, "4")
+	if vm.Result().Len() != 0 {
+		t.Fatal(vm.Result())
+	}
+	if n, err := vm.Call("five"); n != 5 || err != nil || vm.Result().Len() != 0 {
+		t.Fatal(n, err)
+	}
+
+	if n, err := vm.Call("mixed", 7); n != 9 || err != nil {
+		t.Fatal(n, err)
+	}
+	func() {
+		defer func() {
+			if recover() != "on purpose" {
+				t.Fatal("the panic got lost")
+			}
+		}()
+		vm.Call("mixed", 99)
+	}()
+
+	m, err := Compile("(extern nil:show str:text) (show \"a\")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	_, err = m.New(Host{"nil:show str:text": func([]int64) (int64, error) { return 0, nil }}, Limits{})
+	wantKind(t, err, BadArgument, "show takes an array")
+	_, err = m.New(Host{"nil:show str:text": func(string) {}}, Limits{})
+	wantKind(t, err, BadArgument, "want a HostFunc or a HostFuncWith, got func(string)")
+}
+
+func BenchmarkShow(b *testing.B) {
+	vm := instance(b, `(extern nil:show str:text) (fn:f uint32:n (for i 0 n (show "forty bytes of text, more or less, here")))`,
+		Host{"nil:show str:text": func([]Value) (int64, error) { return 0, nil }}, Limits{Fuel: 1 << 60})
+	if _, err := vm.Call("f", int64(b.N)); err != nil {
+		b.Fatal(err)
 	}
 }

@@ -160,8 +160,89 @@ func (m *Module) Close() {
 // until the function returns. An error stops the script.
 type HostFunc func(args []int64) (int64, error)
 
-// Host maps signatures, written as in the script's extern, to functions.
-type Host map[string]HostFunc
+// HostFuncWith is a HostFunc for functions that take arrays or text.
+type HostFuncWith func(args []Value) (int64, error)
+
+// Host maps signatures, written as in the script's extern, to functions. Each is
+// a HostFunc or, if it takes arrays or text, a HostFuncWith:
+//
+//	truevm.Host{
+//		"nil:beep uint16:hertz": func(args []int64) (int64, error) { .. },
+//		"nil:show str:text":     func(args []truevm.Value) (int64, error) { .. },
+//	}
+type Host map[string]any
+
+// Value is what a script gives to the host: a number, a bool as 0 or 1, or an
+// array. It is a copy, so the host may keep it.
+type Value struct {
+	number int64
+	kind   C.int32_t
+	bytes  []byte // the elements as they lie in memory
+}
+
+func newValue(a *C.TvmArg) Value {
+	v := Value{number: int64(a.number), kind: a.kind}
+	if a.kind != C.TVM_NUMBER {
+		v.bytes = C.GoBytes(a.data, C.int(int(a.len)*v.size()))
+	}
+	return v
+}
+
+// size is how many bytes one element takes.
+func (v Value) size() int {
+	switch v.kind {
+	case C.TVM_BOOL_ARRAY, C.TVM_INT8_ARRAY, C.TVM_UINT8_ARRAY:
+		return 1
+	case C.TVM_INT16_ARRAY, C.TVM_UINT16_ARRAY:
+		return 2
+	case C.TVM_INT32_ARRAY, C.TVM_UINT32_ARRAY:
+		return 4
+	}
+	return 8
+}
+
+// Int is the number; 0 for an array.
+func (v Value) Int() int64 { return v.number }
+
+// Len is the number of elements in the array; 0 for a number.
+func (v Value) Len() int { return len(v.bytes) / v.size() }
+
+// Ints returns the elements of the array.
+func (v Value) Ints() []int64 {
+	out := make([]int64, v.Len())
+	for i := range out {
+		p := unsafe.Pointer(&v.bytes[i*v.size()])
+		switch v.kind {
+		case C.TVM_BOOL_ARRAY, C.TVM_UINT8_ARRAY:
+			out[i] = int64(*(*uint8)(p))
+		case C.TVM_INT8_ARRAY:
+			out[i] = int64(*(*int8)(p))
+		case C.TVM_INT16_ARRAY:
+			out[i] = int64(*(*int16)(p))
+		case C.TVM_UINT16_ARRAY:
+			out[i] = int64(*(*uint16)(p))
+		case C.TVM_INT32_ARRAY:
+			out[i] = int64(*(*int32)(p))
+		case C.TVM_UINT32_ARRAY:
+			out[i] = int64(*(*uint32)(p))
+		default:
+			out[i] = *(*int64)(p)
+		}
+	}
+	return out
+}
+
+// String is the text in a str or uint8[], with bytes that are not UTF-8 left as
+// they are. Other values are formatted as numbers.
+func (v Value) String() string {
+	switch v.kind {
+	case C.TVM_UINT8_ARRAY:
+		return string(v.bytes)
+	case C.TVM_NUMBER:
+		return strconv.FormatInt(v.number, 10)
+	}
+	return fmt.Sprint(v.Ints())
+}
 
 // Limits bounds one Call. Zero fields mean the default.
 type Limits struct {
@@ -185,7 +266,23 @@ type callState struct {
 
 type binding struct {
 	fn   HostFunc
+	with HostFuncWith // instead of fn
 	call *callState
+}
+
+func bind(fn any, call *callState) (b binding, ok bool) {
+	b.call = call
+	switch fn := fn.(type) {
+	case HostFunc:
+		b.fn = fn
+	case func([]int64) (int64, error):
+		b.fn = fn
+	case HostFuncWith:
+		b.with = fn
+	case func([]Value) (int64, error):
+		b.with = fn
+	}
+	return b, b.fn != nil || b.with != nil
 }
 
 // New links the module with what the host grants. Close the instance when done.
@@ -196,11 +293,17 @@ func (m *Module) New(host Host, limits Limits) (*Instance, error) {
 	vm := &Instance{}
 	h := C.tvm_host_new()
 	for sig, fn := range host {
-		handle := cgo.NewHandle(binding{fn, &vm.call})
+		b, ok := bind(fn, &vm.call)
+		if !ok {
+			C.tvm_host_free(h)
+			vm.Close()
+			return nil, &Error{Kind: BadArgument, Message: fmt.Sprintf("%s: want a HostFunc or a HostFuncWith, got %T", sig, fn)}
+		}
+		handle := cgo.NewHandle(b)
 		vm.handles = append(vm.handles, handle)
 		text := C.CString(sig)
 		var msg *C.char
-		s := C.grant(h, text, C.uintptr_t(handle), &msg)
+		s := C.grant(h, text, C.uintptr_t(handle), C.bool(b.with != nil), &msg)
 		C.free(unsafe.Pointer(text))
 		if err := failure(s, msg); err != nil {
 			C.tvm_host_free(h)
@@ -227,7 +330,8 @@ func (m *Module) New(host Host, limits Limits) (*Instance, error) {
 	return vm, nil
 }
 
-// Call runs a function of the script. Bools are 0 and 1, nil gives 0.
+// Call runs a function of the script. Bools are 0 and 1, nil gives 0, an array
+// gives its length, see Result.
 func (vm *Instance) Call(name string, args ...int64) (int64, error) {
 	if vm.ptr == nil {
 		return 0, errClosed
@@ -240,7 +344,7 @@ func (vm *Instance) Call(name string, args ...int64) (int64, error) {
 	return int64(result), vm.outcome(s, msg)
 }
 
-// Arg is an argument of CallWith, made by Int or Array.
+// Arg is an argument of CallWith, made by Int, Array or Text.
 type Arg struct {
 	kind   C.int32_t
 	number int64
@@ -290,6 +394,9 @@ func Array[T Element](s []T) Arg {
 	return a
 }
 
+// Text passes a copy of s to a parameter that takes str or uint8[].
+func Text(s string) Arg { return Array([]byte(s)) }
+
 // CallWith is Call for functions that take arrays:
 //
 //	vm.CallWith("tick", truevm.Int(frame), truevm.Array(screen))
@@ -312,6 +419,14 @@ func (vm *Instance) CallWith(name string, args ...Arg) (int64, error) {
 	var msg *C.char
 	s := C.tvm_call_with(vm.ptr, text, unsafe.SliceData(list), C.size_t(len(list)), &result, &msg)
 	return int64(result), vm.outcome(s, msg)
+}
+
+// Result is the array that the last Call or CallWith returned. It is empty if that
+// returned anything else or failed.
+func (vm *Instance) Result() Value {
+	var a C.TvmArg
+	C.tvm_result(vm.ptr, &a)
+	return newValue(&a)
 }
 
 // outcome turns the status of a call into an error, adding what the HostFunc
@@ -347,8 +462,27 @@ func (vm *Instance) Close() {
 }
 
 //export truevmCallHost
-func truevmCallHost(handle C.uintptr_t, args *C.int64_t, nargs C.size_t, result *C.int64_t) (status C.int32_t) {
+func truevmCallHost(handle C.uintptr_t, args *C.int64_t, nargs C.size_t, result *C.int64_t) C.int32_t {
 	b := cgo.Handle(handle).Value().(binding)
+	return b.run(result, func() (int64, error) {
+		return b.fn(unsafe.Slice((*int64)(unsafe.Pointer(args)), nargs))
+	})
+}
+
+//export truevmCallHostWith
+func truevmCallHostWith(handle C.uintptr_t, args *C.TvmArg, nargs C.size_t, result *C.int64_t) C.int32_t {
+	b := cgo.Handle(handle).Value().(binding)
+	return b.run(result, func() (int64, error) {
+		list := unsafe.Slice(args, nargs)
+		values := make([]Value, len(list))
+		for i := range list {
+			values[i] = newValue(&list[i])
+		}
+		return b.with(values)
+	})
+}
+
+func (b binding) run(result *C.int64_t, fn func() (int64, error)) (status C.int32_t) {
 	// A panic must not unwind through the VM's frames. Call raises it again.
 	defer func() {
 		if p := recover(); p != nil {
@@ -356,7 +490,7 @@ func truevmCallHost(handle C.uintptr_t, args *C.int64_t, nargs C.size_t, result 
 			status = 1
 		}
 	}()
-	v, err := b.fn(unsafe.Slice((*int64)(unsafe.Pointer(args)), nargs))
+	v, err := fn()
 	if err != nil {
 		b.call.err = err
 		return 1

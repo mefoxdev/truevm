@@ -111,10 +111,21 @@ impl Ty {
     pub fn is_array(self) -> bool {
         matches!(self, Ty::Array { .. })
     }
+    /// The type of an array's elements.
+    pub fn elem(of: Elem) -> Ty {
+        Ty::from_vm(of.into())
+    }
+    /// The type of an array with this many elements, if that is known.
+    pub fn array(of: Elem, len: Option<i128>) -> Ty {
+        Ty::Array { of, len: len.and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0) }
+    }
     pub fn within(self, o: Ty) -> bool {
         match (self, o) {
             (Ty::Never, _) => true,
             (Ty::Int(a), Ty::Int(b)) => a.within(b),
+            (Ty::Array { of: a, len: n }, Ty::Array { of: b, len: m }) => {
+                Ty::elem(a).within(Ty::elem(b)) && (m.is_none() || n == m)
+            }
             (a, b) => a == b,
         }
     }
@@ -122,6 +133,15 @@ impl Ty {
         match (self, o) {
             (Ty::Never, t) | (t, Ty::Never) => Some(t),
             (Ty::Int(a), Ty::Int(b)) => Some(Ty::Int(a.hull(b))),
+            (Ty::Array { of: a, len: n }, Ty::Array { of: b, len: m }) => {
+                let of = match (a, b) {
+                    (Elem::Int { lo: a, hi: b }, Elem::Int { lo: c, hi: d }) => {
+                        Elem::Int { lo: a.min(c), hi: b.max(d) }
+                    }
+                    _ => (a == b).then_some(a)?,
+                };
+                Some(Ty::Array { of, len: n.filter(|_| n == m) })
+            }
             (a, b) => (a == b).then_some(a),
         }
     }

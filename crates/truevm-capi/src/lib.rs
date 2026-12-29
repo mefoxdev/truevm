@@ -7,7 +7,7 @@ use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use truevm::{verify, Arg, Element, Host, HostArray, Instance, Limits, LinkError, Module, Trap};
+use truevm::{verify, Arg, Element, Host, HostArray, Instance, Limits, LinkError, Module, Trap, Value, View};
 
 type Status = i32;
 const OK: Status = 0;
@@ -32,6 +32,8 @@ pub struct TvmInstance {
     /// Set while a call runs. Guards `vm` against re-entry and other threads.
     busy: AtomicBool,
     vm: UnsafeCell<Instance>,
+    /// What `tvm_result` last pointed to.
+    result: UnsafeCell<Vec<i64>>,
 }
 
 #[repr(C)]
@@ -44,6 +46,8 @@ pub struct TvmLimits {
 
 type TvmHostFn =
     unsafe extern "C" fn(*mut c_void, *const i64, usize, *mut i64) -> i32;
+type TvmHostFnWith =
+    unsafe extern "C" fn(*mut c_void, *const TvmArg, usize, *mut i64) -> i32;
 
 fn text(s: String) -> *mut c_char {
     // Messages can quote a script, which may contain NUL.
@@ -196,6 +200,31 @@ pub unsafe extern "C" fn tvm_host_grant(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn tvm_host_grant_with(
+    host: *mut Host, sig: *const c_char, f: Option<TvmHostFnWith>, user: *mut c_void,
+    err: *mut *mut c_char,
+) -> Status {
+    let r = (|| {
+        let host = unsafe { host.as_mut() }.ok_or_else(|| bad("host is NULL"))?;
+        let f = f.ok_or_else(|| bad("function is NULL"))?;
+        host.add_with(unsafe { string(sig) }?, move |args| {
+            let mut copies = vec![Vec::new(); args.len()];
+            let list: Vec<TvmArg> = args.iter().zip(&mut copies).map(|(a, copy)| match a {
+                Value::Number(number) => TvmArg { kind: NUMBER, number: *number, data: ptr::null_mut(), len: 0 },
+                Value::Array(view) => export(view, copy),
+            }).collect();
+            let mut result = 0;
+            match unsafe { f(user, list.as_ptr(), list.len(), &mut result) } {
+                0 => Ok(result),
+                code => Err(format!("code {code}")),
+            }
+        })
+        .map_err(|e| (E_ARGUMENT, e))
+    })();
+    unsafe { finish(r, err, |()| ()) }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn tvm_host_free(host: *mut Host) {
     drop(unsafe { take(host) });
 }
@@ -224,7 +253,9 @@ pub unsafe extern "C" fn tvm_instance_new(
             (status, e.to_string())
         })
     })();
-    let wrap = |vm| TvmInstance { busy: AtomicBool::new(false), vm: UnsafeCell::new(vm) };
+    let wrap = |vm| TvmInstance {
+        busy: AtomicBool::new(false), vm: UnsafeCell::new(vm), result: UnsafeCell::default(),
+    };
     unsafe { finish(r, err, |vm| give(wrap(vm), out)) }
 }
 
@@ -293,6 +324,24 @@ pub struct TvmArg {
 const NUMBER: i32 = 0;
 const LAST_KIND: i32 = 8;
 
+/// Copies a script's array to `memory` as an array of the smallest C type that
+/// holds its elements. Slots of 8 bytes are aligned well enough for any of them.
+fn export(view: &View, memory: &mut Vec<i64>) -> TvmArg {
+    let (lo, hi) = view.range();
+    let holds = |kind: &i32| {
+        let (least, most) = with_element!(*kind, T => T::RANGE, else (0, 0));
+        // For numbers that are never negative, an unsigned type.
+        least <= lo && hi <= most && (lo < 0 || least == 0)
+    };
+    let kind = if view.holds_bools() { 1 } else { (2..LAST_KIND).find(holds).unwrap_or(LAST_KIND) };
+    let size = with_element!(kind, T => std::mem::size_of::<T>(), else 8);
+    memory.clear();
+    memory.resize((view.len() * size).div_ceil(8), 0);
+    let mut to = Lent { kind, data: memory.as_mut_ptr().cast(), len: view.len() };
+    view.iter().enumerate().for_each(|(i, v)| to.write(i, &[v]));
+    TvmArg { kind, number: 0, data: to.data, len: to.len }
+}
+
 unsafe fn call(
     vm: *mut TvmInstance, name: *const c_char, result: *mut i64, err: *mut *mut c_char,
     run: impl FnOnce(&mut Instance, &str) -> Result<Result<i64, Trap>, Failure>,
@@ -358,6 +407,21 @@ pub unsafe extern "C" fn tvm_call_with(
         Ok(vm.call_with(name, list))
     };
     unsafe { call(vm, name, result, err, run) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tvm_result(vm: *const TvmInstance, out: *mut TvmArg) {
+    let mut found = TvmArg { kind: NUMBER, number: 0, data: ptr::null_mut(), len: 0 };
+    if let Some(vm) = unsafe { vm.as_ref() } {
+        if !vm.busy.swap(true, Ordering::Acquire) {
+            // SAFETY: `busy` was false, so no other reference to either exists.
+            found = export(&unsafe { &*vm.vm.get() }.result(), unsafe { &mut *vm.result.get() });
+            vm.busy.store(false, Ordering::Release);
+        }
+    }
+    if !out.is_null() {
+        unsafe { *out = found };
+    }
 }
 
 #[no_mangle]

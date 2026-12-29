@@ -1,4 +1,4 @@
-# Массивы между хостом и скриптом
+# Массивы и текст между хостом и скриптом
 
 Хост может отдать скрипту целый массив: картинку, карту уровня, здоровье всех персонажей. Скрипт
 меняет его, а хост после вызова видит результат. Это один переход через границу вместо тысяч.
@@ -82,6 +82,112 @@ value 101 is out of range, hp: 40 0 101 0
 ```
 
 В третий раз в массиве оказалось число 101, а скрипту обещали `int[0..100]`. Вызов не состоялся.
+
+## Текст
+
+Строка для скрипта — массив байтов, для неё есть короткая запись: `truevm.Text("Лиса")` в Go. Обратно
+текст идёт двумя путями: скрипт вызывает функцию хоста или возвращает строку.
+
+<!-- file: examples/embed/message.tl -->
+```lisp
+; Text goes both ways: the script shows messages and gives names back.
+(extern nil:show str:text)
+
+(fn:item-name uint8:item
+  (if (= item 0) "меч"
+    (if (= item 1) "щит" (type:str "предмет №" item))))
+
+(fn:found str:player uint8:item uint16:coins
+  (show (type:str player " находит " (item-name item) " и монеты: " coins)))
+```
+
+**Go.** Функция хоста, которой нужен массив или текст, принимает `[]truevm.Value`:
+
+<!-- file: bindings/go/examples/message/main.go -->
+```go
+	host := truevm.Host{
+		"nil:show str:text": func(args []truevm.Value) (int64, error) {
+			fmt.Println(args[0])
+			return 0, nil
+		},
+	}
+```
+
+Возвращённый массив лежит в `Result`, а сам вызов даёт его длину:
+
+<!-- file: bindings/go/examples/message/main.go -->
+```go
+	// Text for the script.
+	if _, err := vm.CallWith("found", truevm.Text("Лиса"), truevm.Int(1), truevm.Int(250)); err != nil {
+		log.Fatal(err)
+	}
+	// Text from the script.
+	if _, err := vm.Call("item-name", 7); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(vm.Result())
+```
+
+**Rust.** `grant_with` вместо `grant`:
+
+<!-- file: crates/truelisp/examples/message.rs -->
+```rust
+    let host = Host::new().grant_with("nil:show str:text", |args| {
+        if let [Value::Array(text)] = args {
+            println!("{}", text.text());
+        }
+        Ok(0)
+    })?;
+```
+
+<!-- file: crates/truelisp/examples/message.rs -->
+```rust
+    // Text from the script.
+    vm.call("item-name", &[7]).map_err(|t| t.to_string())?;
+    println!("{}", vm.result().text());
+```
+
+**C.** `tvm_host_grant_with` и `tvm_result`. Нуля в конце текста нет, поэтому печатайте с длиной:
+
+<!-- file: examples/embed/message.c -->
+```c
+/* The game's side: shows one line. The text does not end in NUL. */
+static int32_t show(void *user, const TvmArg *args, size_t nargs, int64_t *result) {
+    (void)user, (void)nargs, (void)result;
+    printf("%.*s\n", (int)args[0].len, (const char *)args[0].data);
+    return 0;
+}
+```
+
+<!-- file: examples/embed/message.c -->
+```c
+    /* Text from the script. */
+    int64_t item = 7;
+    if (tvm_call(vm, "item-name", &item, 1, NULL, &err) != TVM_OK) goto fail;
+    TvmArg name;
+    tvm_result(vm, &name);
+    printf("%.*s\n", (int)name.len, (const char *)name.data);
+```
+
+**Python**
+
+<!-- file: examples/embed/message.py -->
+```python
+def text(arg):
+    return c.string_at(arg.data, arg.len).decode(errors="replace")
+
+
+@HOST_FN_WITH
+def show(user, args, nargs, result):
+    print(text(args[0]))
+    return 0
+```
+
+Функция хоста получает копию, уже проверенную по типу из `extern`. В C и Rust она живёт до выхода из
+этой функции, а результат вызова — до следующего вызова. В Go `Value` можно хранить сколько угодно.
+
+Скрипт не обязан присылать правильный UTF-8. Go и C отдают байты как есть, `text()` в Rust ставит `�`
+на место испорченных.
 
 ## Скрипт работает с копией
 
@@ -173,4 +279,5 @@ value 101 is out of range, hp: 40 0 101 0
 
 ## Чего ещё нет
 
-Массив нельзя вернуть как результат и нельзя передать из скрипта в функцию хоста через `extern`.
+Функция хоста не может вернуть массив или записать что-то в массив скрипта. Если скрипту нужны данные
+посреди работы, передайте их заранее, при вызове.

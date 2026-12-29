@@ -189,13 +189,19 @@ fn nothing_survives_a_call() {
             // Leaves the first element deep in the frame of a callee.
             func("outer", vec![array], 2, vec![op(Code::Mov, 1, 0, 0), op(Code::Call, 5, 1, 0), Op::ldi(0, 0), op(Code::Ret, 0, 0, 0)]),
             func("inner", vec![array], 50, vec![Op::ldi(1, 0), op(Code::Load, 49, 0, 1), op(Code::Ret, 49, 0, 0)]),
+            // Leaves copies in the arena, and one more in the place it is kept at.
+            func("grow", vec![array], 4, vec![
+                op(Code::Mark, 1, 0, 0), op(Code::Join, 2, 0, 0), op(Code::Join, 2, 2, 0), op(Code::Keep, 2, 1, 0),
+                op(Code::Ret, 1, 0, 0),
+            ]),
             func("wait", vec![array], 2, vec![op(Code::Host, 0, 1, 0), op(Code::Ret, 1, 0, 0)]),
         ],
+        consts: vec![ArrayRef::layout(Elem::Int { lo: i64::MIN, hi: i64::MAX }, 1).0],
         ..Module::default()
     };
     let host = Host::new().grant("int64:ask", |_| panic!("on purpose")).unwrap();
     let mut v = Instance::new(m, host, Limits { stack: STACK, ..Limits::default() }).unwrap();
-    let slot = |i: usize, len: i64| ((i as i64) << 32) | ArrayRef::layout(Elem::Int { lo: i64::MIN, hi: i64::MAX }, 1).0 >> 24 << 24 | len;
+    let slot = |i: usize, len: i64| ArrayRef::layout(Elem::Int { lo: i64::MIN, hi: i64::MAX }, len as u32).at(i).0;
     let clean = |v: &mut Instance, when: &str| {
         // `peek` itself uses the first two slots.
         for i in 2..STACK {
@@ -213,6 +219,8 @@ fn nothing_survives_a_call() {
     }
     assert_eq!(v.call_with("outer", [(&mut secret).into()]), Ok(0));
     clean(&mut v, "a callee");
+    assert_eq!(v.call_with("grow", [(&mut secret).into()]), Ok(STACK as i64));
+    clean(&mut v, "the arena");
     for (i, len) in [(0, STACK as i64), (0, 2), (300, 50), (399, 1)] {
         let _ = v.call("fill", &[slot(i, len), 1234]);
         clean(&mut v, &format!("filling {len} from {i}"));

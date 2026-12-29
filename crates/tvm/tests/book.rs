@@ -3,6 +3,7 @@
 //!
 //!   ; => 4094 : int13 [-4096..4094]     value and type of the program
 //!   ; печатает: 0 1 4                   what `print` received
+//!   ; показывает: раз | два             what `show` received
 //!   ; ошибка: needs a size              part of the compiler's message
 //!   ; остановка: out of range           part of the trap's message
 //!   ; тип add: (int8) -> int8           inferred type of a function
@@ -11,13 +12,14 @@
 //!   ; хост: (f 1 2) => остановка: text
 //!   ; хост: (f [1 2 3] 4) => [5 6 7]  what an array holds after the call; it
 //!                                     never changes if the script was stopped
+//!   ; хост: (f "text" 1) => "text"    text as an argument and as the result
 //!
 //! Code in other languages must follow `<!-- file: path -->` and be a verbatim
 //! part of that file. `console` blocks are executed.
 
 use std::{cell::RefCell, collections::HashMap, fs, path::Path, process::Command, rc::Rc};
 use truelisp::Ty;
-use truevm::{Arg, Host, Instance, Limits, Module, Sig, Type};
+use truevm::{Arg, Host, Instance, Limits, Module, Sig, Type, Value};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
@@ -91,9 +93,20 @@ fn check_lisp(b: &Block) {
         .map(|(name, v)| (name, v.parse().unwrap()))
         .collect();
     let printed = Rc::new(RefCell::new(Vec::new()));
+    let shown = Rc::new(RefCell::new(Vec::new()));
     let mut host = Host::new();
     for sig in &m.hosts {
         let answer = answers.get(sig.name.as_str()).copied().unwrap_or(low(sig.ret));
+        if sig.name == "show" {
+            let log = shown.clone();
+            host.add_with(&sig.to_string(), move |a| {
+                let [Value::Array(text)] = a else { panic!("show takes one text") };
+                log.borrow_mut().push(text.text());
+                Ok(answer)
+            })
+            .unwrap();
+            continue;
+        }
         let (log, is_print) = (printed.clone(), sig.name == "print");
         host.add(&sig.to_string(), move |a| {
             if is_print {
@@ -108,7 +121,9 @@ fn check_lisp(b: &Block) {
     let ran = main.map(|ret| (vm.call("main", &[]), ret));
     if let [want] = note("=> ")[..] {
         let (v, ret) = ran.clone().unwrap_or_else(|| panic!("{at}: nothing to run"));
-        assert_eq!(format!("{} : {}", v.unwrap(), Ty::from_vm(ret)), want, "{at}");
+        let v = v.unwrap();
+        let v = if matches!(ret, Type::Array { .. }) { array(&vm) } else { v.to_string() };
+        assert_eq!(format!("{v} : {}", Ty::from_vm(ret)), want, "{at}");
     } else if let [want] = note("остановка: ")[..] {
         let trap = ran.clone().unwrap().0.unwrap_err().to_string();
         assert!(trap.contains(want), "{at}: {trap}");
@@ -124,9 +139,12 @@ fn check_lisp(b: &Block) {
         let (name, mut rest) = call.trim_matches(['(', ')']).split_once(' ').unwrap();
         // Arrays and runs of plain numbers, in order.
         let mut parts: Vec<(bool, Vec<i64>)> = Vec::new();
-        while let Some((before, tail)) = rest.split_once('[') {
-            let (inside, after) = tail.split_once(']').unwrap();
-            parts.extend([(false, numbers(before)), (true, numbers(inside))]);
+        while let Some(i) = rest.find(['[', '"']) {
+            let (before, tail) = (&rest[..i], &rest[i + 1..]);
+            let text = rest[i..].starts_with('"');
+            let (inside, after) = tail.split_once(if text { '"' } else { ']' }).unwrap();
+            let inside = if text { inside.bytes().map(i64::from).collect() } else { numbers(inside) };
+            parts.extend([(false, numbers(before)), (true, inside)]);
             rest = after;
         }
         parts.push((false, numbers(rest)));
@@ -146,15 +164,28 @@ fn check_lisp(b: &Block) {
                 let shown: Vec<_> = arrays.map(|(_, xs)| format!("{xs:?}").replace(',', "")).collect();
                 assert_eq!(shown.join(" "), want, "{at}")
             }
+            (Ok(_), None) if want.starts_with('"') => assert_eq!(array(&vm), want, "{at}"),
             (Ok(v), None) => assert_eq!(v.to_string(), want, "{at}"),
             (Err(t), Some(want)) => assert!(t.to_string().contains(want), "{at}: {t}"),
             (got, _) => panic!("{at}: {call} gave {got:?}, not {want}"),
         }
     }
+    if let [want] = note("показывает: ")[..] {
+        assert_eq!(shown.borrow().join(" | "), want, "{at}");
+    }
     // A comment that looks like an expectation must be one.
-    let known = ["=> ", "печатает: ", "остановка: ", "тип ", "хост: "];
+    let known = ["=> ", "печатает: ", "показывает: ", "остановка: ", "тип ", "хост: "];
     for n in notes.iter().filter(|n| n.contains("=>") || n.contains(": ")) {
         assert!(b.file.is_some() || known.iter().any(|k| n.starts_with(k)), "{at}: unknown note {n:?}");
+    }
+}
+
+/// The array that the last call returned: bytes as text, the rest as numbers.
+fn array(vm: &Instance) -> String {
+    let a = vm.result();
+    match a.range() {
+        (0, 255) => format!("{:?}", a.text()),
+        _ => format!("{:?}", a.iter().collect::<Vec<_>>()),
     }
 }
 
@@ -228,7 +259,7 @@ fn links_lead_somewhere() {
 /// The messages explained in errors.md must still exist.
 #[test]
 fn error_messages_are_current() {
-    let source: String = ["truevm/src/interp.rs", "truevm/src/verify.rs", "truevm/src/bytecode.rs", "truelisp/src/compile.rs"]
+    let source: String = ["truevm/src/interp.rs", "truevm/src/verify.rs", "truevm/src/bytecode.rs", "truelisp/src/reader.rs", "truelisp/src/compile.rs"]
         .map(|f| fs::read_to_string(format!("{ROOT}/crates/{f}")).unwrap())
         .concat()
         .replace("\\\n", "\n");
@@ -247,7 +278,7 @@ fn error_messages_are_current() {
 /// Modules survive a round trip, so the book's `build` and `run` agree.
 #[test]
 fn examples_run_from_bytecode() {
-    for f in ["add", "mod", "contracts", "arrays"] {
+    for f in ["add", "mod", "contracts", "arrays", "text"] {
         let src = fs::read_to_string(format!("{ROOT}/examples/{f}.tl")).unwrap();
         let m = truelisp::compile(&src).unwrap();
         assert_eq!(Module::decode(&m.encode()).unwrap(), m);

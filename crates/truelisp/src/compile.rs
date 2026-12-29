@@ -5,13 +5,15 @@
 //! ranges are not enough, and for contracts, it asks the prover, which also
 //! knows how values relate to each other (see `Val::term` and `Gen::facts`).
 //!
-//! An array is known by its length, its elements only by their type. Arrays are
-//! not values: they are made by `let`, die with it, and can only be passed to a
-//! function by name. So nothing here has to ask who else can see an array.
+//! An array is known by its length, its elements only by their type. Its value is
+//! a reference, see `ArrayRef`, to one of three places: the registers of a typed
+//! variable, which can be changed; the module's data, for constants; the arena,
+//! for arrays made while running. The last two never change. A reference to a
+//! variable (`Val::view`) is replaced by a copy when it could outlive the variable
+//! or see it change, so a program cannot tell references from values.
 //!
-//! Function
-//! result types depend on each other, so the whole program is walked until
-//! they stop changing; the code from the last walk is the output.
+//! Function result types depend on each other, so the whole program is walked
+//! until they stop changing; the code from the last walk is the output.
 
 use crate::prove::{impossible, prove, Budget, Fact, Lin, Sym};
 use crate::reader::{read, Expr, Node};
@@ -27,7 +29,7 @@ pub const MAIN: &str = "main";
 const RESERVED: &[&str] = &[
     "fn", "extern", "do", "if", "let", "set", "while", "for", "and", "or", "not", "true", "false",
     "requires", "ensures", "invariant", "prove", "+", "-", "*", "/", "%", "<", "<=", ">", ">=", "=", "!=",
-    "at", "len",
+    "at", "len", "slice", "type",
 ];
 
 /// How many cases the prover may examine: for a required proof, and for an
@@ -57,12 +59,15 @@ struct Val {
     /// The value as the prover sees it: of an array, its length. Meaningless
     /// for nil.
     term: Lin,
+    /// An array that may be the memory of a variable, or a part of it.
+    view: bool,
 }
 
 struct Var {
     name: String,
     reg: u16,
-    /// Declared type; only declared variables can be `set`.
+    /// Declared type; only declared variables can be `set`. An array given as a
+    /// parameter counts as declared.
     decl: Option<Ty>,
     /// What is known about the value at this point.
     now: Ty,
@@ -74,8 +79,13 @@ struct Gen<'a> {
     hosts: &'a [Def<'a>],
     writes: &'a Writes,
     module: &'a mut Module,
+    literals: &'a mut Literals,
     budget: &'a Budget,
     code: Vec<Op>,
+    /// Whether the code so far leaves arrays in the arena.
+    grows: bool,
+    /// Whether a contract is being evaluated.
+    ghostly: bool,
     vars: Vec<Var>,
     next: u16,
     nregs: u16,
@@ -86,6 +96,9 @@ struct Gen<'a> {
     /// expressions get equal symbols.
     products: BTreeMap<(&'static str, Lin, Lin), Lin>,
 }
+
+/// Constant arrays that the module already has: layout and contents to reference.
+type Literals = HashMap<(i64, Vec<i64>), i64>;
 
 pub fn compile(src: &str) -> Result<Module, Error> {
     let forms = read(src)?;
@@ -151,13 +164,15 @@ pub fn compile(src: &str) -> Result<Module, Error> {
             hosts: hosts.iter().map(|h| sig(h, h.ret.get())).collect(),
             ..Module::default()
         };
+        let mut literals = Literals::new();
         let mut done: Vec<Option<Func>> = fns.iter().map(|_| None).collect();
         let mut grew = None;
         let mut tighter = Vec::new();
         for &i in &order {
             let f = &fns[i];
             let mut g = Gen {
-                fns: &fns, hosts: &hosts, writes: &writes, module: &mut module, budget: &budget,
+                fns: &fns, hosts: &hosts, writes: &writes, module: &mut module,
+                literals: &mut literals, budget: &budget, grows: false, ghostly: false,
                 code: vec![], vars: vec![], next: 0, nregs: 1,
                 facts: vec![], syms: 0, products: BTreeMap::new(),
             };
@@ -346,10 +361,18 @@ fn declare(pos: Pos, rest: &[Expr]) -> Result<Def<'_>, Error> {
     }
     let (name, ret) = typed(head)?;
     let params = params(ps)?;
-    if params.iter().any(|(_, t)| t.is_array()) || ret.is_array() {
-        return err(pos, "extern cannot take or return an array yet, only numbers and bools");
+    if ret.is_array() {
+        return err(head.pos, "extern cannot return an array: the host only reads arrays, it does not make them");
     }
     Ok(Def { pos, name, params, ret: Cell::new(ret), requires: vec![], ensures: vec![], body: &[] })
+}
+
+/// The variable that an array, or a slice of one, belongs to.
+fn owner(e: &Expr) -> Option<&str> {
+    match e.form() {
+        Some(("slice", [array, ..])) => owner(array),
+        _ => e.sym(),
+    }
 }
 
 /// The argument number of a function that a variable was passed to.
@@ -384,10 +407,8 @@ fn touches<'e>(e: &'e Expr, local: &mut Vec<&'e str>, out: &mut Vec<(&'e str, Pa
         }
         Some((f, args)) if !RESERVED.contains(&f) => {
             for (k, x) in args.iter().enumerate() {
-                match x.sym() {
-                    Some(n) if free(local, n) => out.push((n, Some((f, k)))),
-                    _ => touches(x, local, out),
-                }
+                out.extend(owner(x).filter(|n| free(local, n)).map(|n| (n, Some((f, k)))));
+                touches(x, local, out);
             }
         }
         _ => items.iter().for_each(|e| touches(e, local, out)),
@@ -402,7 +423,7 @@ fn pure(e: &Expr) -> Result<(), Error> {
         &["+", "-", "*", "/", "%", "<", "<=", ">", ">=", "=", "!=", "and", "or", "not", "len"];
     match e.form() {
         Some(("at", _)) => {
-            err(e.pos, "a contract cannot look inside an array: only the type of its elements is known")
+            err(e.pos, INSIDE)
         }
         Some((op, args)) if ALLOWED.contains(&op) => args.iter().try_for_each(pure),
         None if e.list().is_none() => Ok(()),
@@ -431,21 +452,50 @@ fn is_true(t: &Lin) -> Fact {
 /// Possible lengths of `T[]`.
 const ANY_LEN: Range = Range { lo: 0, hi: ArrayRef::MAX_LEN as i128, nz: false };
 
+/// What text is made of.
+const BYTE: Elem = Elem::Int { lo: 0, hi: 255 };
+
+const INSIDE: &str = "a contract cannot look inside an array: only the type of its elements is known";
+
+/// How many characters the numbers of a range take in decimal.
+fn digits(r: Range) -> Range {
+    let of = |v: i128| v.to_string().len() as i128;
+    let least = if r.lo > 0 { of(r.lo) } else if r.hi < 0 { of(r.hi) } else { 1 };
+    Range::new(least, of(r.lo).max(of(r.hi)))
+}
+
 type State = Vec<(Ty, Lin)>;
+
+/// Registers to compare: two numbers, or whether two arrays are the same.
+enum Sides {
+    Numbers(u16, u16),
+    Arrays(u16),
+}
 
 impl<'a> Gen<'a> {
     fn function(&mut self, f: &Def) -> Result<Ty, Error> {
         for (name, ty) in &f.params {
             let reg = self.alloc(f.pos)?;
             let term = self.fresh(*ty);
-            self.vars.push(Var { name: name.clone(), reg, decl: None, now: *ty, term });
+            let decl = ty.is_array().then_some(*ty);
+            self.vars.push(Var { name: name.clone(), reg, decl, now: *ty, term });
         }
         for e in &f.requires {
             if !self.assume(e)? || impossible(&self.facts, EFFORT, self.budget) {
                 return err(e.pos, format!("requires can never hold: {e}"));
             }
         }
+        // Callees use the registers above their arguments, so a place for the mark
+        // must be found before the body.
+        let mark = self.alloc(f.pos)?;
         let v = self.body(f.pos, f.body, None)?;
+        if v.ty.is_array() || self.grows {
+            self.emit(f.pos, match v.ty.is_array() {
+                true => Op::new(Code::Keep, v.reg, mark, 0),
+                false => Op::new(Code::Release, mark, 0, 0),
+            })?;
+            self.insert(f.pos, 0, Op::new(Code::Mark, mark, 0, 0))?;
+        }
         self.emit(f.pos, Op::new(Code::Ret, v.reg, 0, 0))?;
         if v.ty == Ty::Never {
             return Ok(v.ty);
@@ -522,8 +572,12 @@ impl<'a> Gen<'a> {
         pure(e)?;
         let code = std::mem::take(&mut self.code);
         let (next, nregs, consts) = (self.next, self.nregs, self.module.consts.len());
+        let grows = self.grows;
+        self.ghostly = true;
         let fact = self.branch(e, false)?.1;
+        self.ghostly = false;
         self.code = code;
+        self.grows = grows;
         (self.next, self.nregs) = (next, nregs);
         self.module.consts.truncate(consts);
         Ok(fact)
@@ -569,6 +623,32 @@ impl<'a> Gen<'a> {
         }
         self.code.push(op);
         Ok(self.code.len() - 1)
+    }
+
+    /// Puts an instruction in front of the one at `at`. No jump leads from `at` or
+    /// beyond to code before it, and jumps to `at` itself from before it now lead
+    /// to the new instruction.
+    fn insert(&mut self, pos: Pos, at: usize, op: Op) -> Result<(), Error> {
+        self.emit(pos, op)?;
+        self.code[at..].rotate_right(1);
+        for op in &mut self.code[at + 1..] {
+            match op.code {
+                Code::Jmp | Code::Back => op.a += 1,
+                Code::Jz | Code::Jnz => op.b += 1,
+                Code::JLt | Code::JLe | Code::JEq | Code::JNe | Code::ForLoop => op.c += 1,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends a step of a loop: whatever it has put in the arena goes. Returns
+    /// whether there was anything.
+    fn step(&mut self, pos: Pos, mark: u16) -> Result<bool, Error> {
+        if self.grows {
+            self.emit(pos, Op::new(Code::Release, mark, 0, 0))?;
+        }
+        Ok(self.grows)
     }
 
     /// Points forward jumps at the next instruction.
@@ -651,11 +731,11 @@ impl<'a> Gen<'a> {
     }
 
     fn nil(reg: u16) -> Val {
-        Val { ty: Ty::Nil, reg, term: Lin::default() }
+        Val { ty: Ty::Nil, reg, term: Lin::default(), view: false }
     }
 
     fn never(reg: u16) -> Val {
-        Val { ty: Ty::Never, reg, term: Lin::default() }
+        Val { ty: Ty::Never, reg, term: Lin::default(), view: false }
     }
 
     /// Compiles `e`. The value ends up in `dst` when given, otherwise in a
@@ -667,26 +747,22 @@ impl<'a> Gen<'a> {
                 let reg = self.dst(pos, dst)?;
                 self.load(pos, reg, *n)?;
                 let n = *n as i128;
-                return Ok(Val { ty: Ty::Int(Range::new(n, n)), reg, term: Lin::num(n) });
+                return Ok(Val { ty: Ty::Int(Range::new(n, n)), reg, term: Lin::num(n), view: false });
             }
             Node::Sym(s) if s == "true" || s == "false" => {
                 let reg = self.dst(pos, dst)?;
                 let n = (s == "true") as i64;
                 self.load(pos, reg, n)?;
-                return Ok(Val { ty: Ty::Bool, reg, term: Lin::num(n as i128) });
+                return Ok(Val { ty: Ty::Bool, reg, term: Lin::num(n as i128), view: false });
             }
+            Node::Str(s) => return self.literal(pos, BYTE, s.bytes().map(i64::from), dst),
             Node::Sym(s) => {
                 let Some(i) = self.var(s) else { return err(pos, unknown(s)) };
-                if self.vars[i].now.is_array() {
-                    return err(pos, format!(
-                        "{s} is an array, not a value: use (at {s} i) or (len {s}), or pass it to a function"
-                    ));
-                }
                 let (ty, reg, term) = (self.vars[i].now, self.vars[i].reg, self.vars[i].term.clone());
                 if let Some(d) = dst.filter(|d| *d != reg) {
                     self.emit(pos, Op::new(Code::Mov, d, reg, 0))?;
                 }
-                return Ok(Val { ty, reg: dst.unwrap_or(reg), term });
+                return Ok(Val { ty, reg: dst.unwrap_or(reg), term, view: ty.is_array() });
             }
             Node::List(_) => match e.form() {
                 Some(f) => f,
@@ -704,7 +780,7 @@ impl<'a> Gen<'a> {
                 self.land(f);
                 self.load(pos, d, 0)?;
                 self.land(vec![end]);
-                Ok(Val { ty: Ty::Bool, reg: d, term: self.reify(fact) })
+                Ok(Val { ty: Ty::Bool, reg: d, term: self.reify(fact), view: false })
             }
             "do" => self.body(pos, args, dst),
             "if" => self.if_(pos, args, dst),
@@ -712,6 +788,7 @@ impl<'a> Gen<'a> {
             "set" => self.set(pos, args),
             "at" => self.at(pos, args, dst),
             "len" => self.len(pos, args, dst),
+            "slice" => self.slice(pos, args, dst),
             "prove" => {
                 let [x] = args else { return err(pos, "prove needs one condition") };
                 self.must(pos, x, "prove")?;
@@ -736,6 +813,9 @@ impl<'a> Gen<'a> {
         match v.ty {
             Ty::Int(x) => Ok((Some(x), v.reg, v.term)),
             Ty::Never => Ok((None, v.reg, v.term)),
+            t @ Ty::Array { .. } => {
+                err(e.pos, format!("expected an integer, found an array, {t}: take an element with (at {e} i) or its length with (len {e})"))
+            }
             t => err(e.pos, format!("expected an integer, found {t}")),
         }
     }
@@ -893,32 +973,43 @@ impl<'a> Gen<'a> {
             })?;
             ra = d;
         }
-        Ok(Val { ty: acc.map_or(Ty::Never, Ty::Int), reg: ra, term })
+        Ok(Val { ty: acc.map_or(Ty::Never, Ty::Int), reg: ra, term, view: false })
     }
 
-    /// Compiles both sides of a comparison. Returns the operands, with > and
+    /// Compiles both sides of a comparison. Returns what to compare, with > and
     /// >= turned around, and what the comparison says.
-    fn sides(&mut self, pos: Pos, op: &str, args: &[Expr]) -> Result<(u16, u16, Fact), Error> {
+    fn sides(&mut self, pos: Pos, op: &str, args: &[Expr]) -> Result<(Sides, Fact), Error> {
         let [a, b] = args else { return err(pos, format!("{op} needs two operands")) };
         self.no_assignment(args)?;
-        let Val { ty: ta, reg: ra, term: xa } = self.expr(a, None)?;
-        let Val { ty: tb, reg: rb, term: xb } = self.expr(b, None)?;
+        let Val { ty: ta, reg: ra, term: xa, .. } = self.expr(a, None)?;
+        let Val { ty: tb, reg: rb, term: xb, .. } = self.expr(b, None)?;
         let ordered = !matches!(op, "=" | "!=");
         for (t, e) in [(ta, a), (tb, b)] {
-            if t == Ty::Nil || (ordered && t == Ty::Bool) {
+            if t == Ty::Nil || (ordered && (t == Ty::Bool || t.is_array())) {
                 return err(e.pos, format!("{op} cannot compare {t}"));
             }
         }
         if ta.hull(tb).is_none() {
             return err(pos, format!("{op} cannot compare {ta} with {tb}"));
         }
+        if ta.is_array() && tb.is_array() {
+            if self.ghostly {
+                return err(pos, INSIDE);
+            }
+            let r = self.alloc(pos)?;
+            self.emit(pos, Op::new(Code::Same, r, ra, rb))?;
+            // Equal arrays are equally long; more is not known about them.
+            let same = is_true(&self.fresh(Ty::Bool));
+            self.facts.push(Fact::Or(vec![same.not(), Fact::eq(&xa, &xb)]));
+            return Ok((Sides::Arrays(r), if op == "=" { same } else { same.not() }));
+        }
         Ok(match op {
-            "<" => (ra, rb, Fact::lt(&xa, &xb)),
-            "<=" => (ra, rb, Fact::le(&xa, &xb)),
-            ">" => (rb, ra, Fact::lt(&xb, &xa)),
-            ">=" => (rb, ra, Fact::le(&xb, &xa)),
-            "=" => (ra, rb, Fact::eq(&xa, &xb)),
-            _ => (ra, rb, Fact::eq(&xa, &xb).not()),
+            "<" => (Sides::Numbers(ra, rb), Fact::lt(&xa, &xb)),
+            "<=" => (Sides::Numbers(ra, rb), Fact::le(&xa, &xb)),
+            ">" => (Sides::Numbers(rb, ra), Fact::lt(&xb, &xa)),
+            ">=" => (Sides::Numbers(rb, ra), Fact::le(&xb, &xa)),
+            "=" => (Sides::Numbers(ra, rb), Fact::eq(&xa, &xb)),
+            _ => (Sides::Numbers(ra, rb), Fact::eq(&xa, &xb).not()),
         })
     }
 
@@ -926,7 +1017,15 @@ impl<'a> Gen<'a> {
         &mut self, pos: Pos, op: &str, args: &[Expr], dst: Option<u16>,
     ) -> Result<Val, Error> {
         let mark = self.next;
-        let (a, b, fact) = self.sides(pos, op, args)?;
+        let (sides, fact) = self.sides(pos, op, args)?;
+        let (a, b) = match sides {
+            Sides::Numbers(a, b) => (a, b),
+            Sides::Arrays(same) => {
+                let one = self.alloc(pos)?;
+                self.load(pos, one, 1)?;
+                (same, one)
+            }
+        };
         self.next = mark;
         let d = self.dst(pos, dst)?;
         let code = match op {
@@ -936,7 +1035,7 @@ impl<'a> Gen<'a> {
             _ => Code::Ne,
         };
         self.emit(pos, Op::new(code, d, a, b))?;
-        Ok(Val { ty: Ty::Bool, reg: d, term: self.reify(fact) })
+        Ok(Val { ty: Ty::Bool, reg: d, term: self.reify(fact), view: false })
     }
 
     /// Compiles a condition that jumps when it equals `when` and falls
@@ -947,16 +1046,18 @@ impl<'a> Gen<'a> {
         let mark = self.next;
         let out = match e.form() {
             Some((op @ ("<" | "<=" | ">" | ">=" | "=" | "!="), args)) => {
-                let (a, b, fact) = self.sides(pos, op, args)?;
-                let (code, a, b) = match (op, when) {
-                    ("<" | ">", true) => (Code::JLt, a, b),
-                    ("<" | ">", false) => (Code::JLe, b, a),
-                    ("<=" | ">=", true) => (Code::JLe, a, b),
-                    ("<=" | ">=", false) => (Code::JLt, b, a),
-                    ("=", true) | ("!=", false) => (Code::JEq, a, b),
-                    _ => (Code::JNe, a, b),
+                let (sides, fact) = self.sides(pos, op, args)?;
+                let jump = match (sides, op, when) {
+                    (Sides::Numbers(a, b), "<" | ">", true) => Op::new(Code::JLt, a, b, 0),
+                    (Sides::Numbers(a, b), "<" | ">", false) => Op::new(Code::JLe, b, a, 0),
+                    (Sides::Numbers(a, b), "<=" | ">=", true) => Op::new(Code::JLe, a, b, 0),
+                    (Sides::Numbers(a, b), "<=" | ">=", false) => Op::new(Code::JLt, b, a, 0),
+                    (Sides::Numbers(a, b), ..) if (op == "=") == when => Op::new(Code::JEq, a, b, 0),
+                    (Sides::Numbers(a, b), ..) => Op::new(Code::JNe, a, b, 0),
+                    (Sides::Arrays(same), ..) if (op == "=") == when => Op::new(Code::Jnz, same, 0, 0),
+                    (Sides::Arrays(same), ..) => Op::new(Code::Jz, same, 0, 0),
                 };
-                (vec![self.emit(pos, Op::new(code, a, b, 0))?], fact)
+                (vec![self.emit(pos, jump)?], fact)
             }
             Some(("not", args)) => {
                 let [x] = args else { return err(pos, "not needs one operand") };
@@ -1001,7 +1102,7 @@ impl<'a> Gen<'a> {
                 (out, if stop { Fact::Or(conds) } else { Fact::And(conds) })
             }
             _ => {
-                let Val { ty, reg, term } = self.expr(e, None)?;
+                let Val { ty, reg, term, .. } = self.expr(e, None)?;
                 if !matches!(ty, Ty::Bool | Ty::Never) {
                     return err(pos, format!("a condition must be bool, found {ty}"));
                 }
@@ -1068,7 +1169,7 @@ impl<'a> Gen<'a> {
                 Ty::Int(r) => Some(r),
                 _ => None,
             },
-            Node::List(_) => None,
+            Node::Str(_) | Node::List(_) => None,
         }
     }
 
@@ -1142,7 +1243,7 @@ impl<'a> Gen<'a> {
             let Some(ty) = a.ty.hull(b.ty) else {
                 return err(pos, format!("branches have different types: {} and {}", a.ty, b.ty));
             };
-            Val { ty, reg: d, term: either(self, &a.term, &b.term) }
+            Val { ty, reg: d, term: either(self, &a.term, &b.term), view: a.view || b.view }
         };
         self.facts.push(Fact::Or(vec![Fact::And(fa), Fact::And(fb)]));
         Ok(v)
@@ -1158,6 +1259,8 @@ impl<'a> Gen<'a> {
         };
         let d = self.dst(pos, dst)?;
         let (mark, scope) = (self.next, self.vars.len());
+        // Whether anything in this form changes an array it did not make.
+        let mut changed = None;
         for pair in binds.as_chunks::<2>().0 {
             let [target, init] = pair;
             let (name, decl) = match target.sym() {
@@ -1177,13 +1280,63 @@ impl<'a> Gen<'a> {
             if v.ty == Ty::Nil {
                 return err(init.pos, "this expression has no value");
             }
+            if v.view && *changed.get_or_insert_with(|| self.changes_arrays(binds.iter().chain(body))) {
+                self.copy(pos, reg, v.ty)?;
+            }
             let now = self.fits(init.pos, &v, decl.unwrap_or(v.ty), &name)?;
             self.vars.push(Var { name, reg, decl, now, term: v.term });
         }
-        let v = self.body(pos, body, Some(d))?;
+        let mut v = self.body(pos, body, Some(d))?;
+        if v.view && self.vars[scope..].iter().any(|x| x.decl.is_some_and(Ty::is_array)) {
+            self.copy(pos, d, v.ty)?;
+            v.view = false;
+        }
         self.vars.truncate(scope);
         self.next = mark;
         Ok(v)
+    }
+
+    fn changes_arrays<'e>(&self, es: impl IntoIterator<Item = &'e Expr>) -> bool {
+        let array = |n: &str| self.var(n).is_none_or(|i| self.vars[i].now.is_array());
+        self.assigned_in(es).into_iter().any(array)
+    }
+
+    /// Replaces the array in `reg` by a copy that nothing can change.
+    fn copy(&mut self, pos: Pos, reg: u16, ty: Ty) -> Result<(), Error> {
+        let Ty::Array { of, .. } = ty else { return Ok(()) };
+        self.join(pos, reg, reg, of, 1)
+    }
+
+    /// Puts `n` arrays, from register `first` on, together into a new one.
+    fn join(&mut self, pos: Pos, dst: u16, first: u16, of: Elem, n: u32) -> Result<(), Error> {
+        let c = self.constant(pos, ArrayRef::layout(of, n).0)?;
+        self.emit(pos, Op::new(Code::Join, dst, first, c))?;
+        self.grows = true;
+        Ok(())
+    }
+
+    /// An array of constants. It lies in the module's data.
+    fn literal(
+        &mut self, pos: Pos, of: Elem, values: impl ExactSizeIterator<Item = i64>, dst: Option<u16>,
+    ) -> Result<Val, Error> {
+        let n = values.len();
+        let Some(len) = u32::try_from(n).ok().filter(|&n| n <= ArrayRef::MAX_LEN) else {
+            return err(pos, format!("an array can have at most {} elements", ArrayRef::MAX_LEN));
+        };
+        let layout = ArrayRef::layout(of, len);
+        let mut slots = vec![0; layout.slots()];
+        for (i, v) in values.enumerate() {
+            layout.store(&mut slots, 0, i as i64, v);
+        }
+        let data = &mut self.module.data;
+        let array = *self.literals.entry((layout.0, slots)).or_insert_with_key(|(_, slots)| {
+            data.extend(slots);
+            layout.at(data.len() - slots.len()).0
+        });
+        let reg = self.dst(pos, dst)?;
+        self.load(pos, reg, array)?;
+        let n = n as i128;
+        Ok(Val { ty: Ty::array(of, Some(n)), reg, term: Lin::num(n), view: false })
     }
 
     /// Checks that a value fits a type and returns what is then known of it.
@@ -1207,18 +1360,33 @@ impl<'a> Gen<'a> {
         err(pos, format!("{name} is {want}, but this value can be {ty}{hint}"))
     }
 
-    /// An array named by `e`: its register, element type and length.
-    fn array(&self, e: &Expr) -> Result<(&str, u16, Elem, Lin), Error> {
-        let Some(name) = e.sym() else { return err(e.pos, "expected the name of an array") };
-        let Some(v) = self.var(name).map(|i| &self.vars[i]) else { return err(e.pos, unknown(name)) };
-        match v.now {
-            Ty::Array { of, .. } => Ok((&v.name, v.reg, of, v.term.clone())),
-            t => err(e.pos, format!("{name} is {t}, not an array")),
+    /// Compiles an array without giving a variable another register. None if the
+    /// code does not get that far.
+    fn array(&mut self, e: &Expr) -> Result<Option<(u16, Elem, Lin)>, Error> {
+        let v = self.expr(e, None)?;
+        match v.ty {
+            Ty::Array { of, .. } => Ok(Some((v.reg, of, v.term))),
+            Ty::Never => Ok(None),
+            t => err(e.pos, format!("{e} is {t}, not an array")),
         }
     }
 
-    /// Makes an array with every element equal to `init`. The elements take the
-    /// registers right after `reg`.
+    /// Checks that the elements of an array may be changed.
+    fn changeable(&self, e: &Expr, why: &str) -> Result<(), Error> {
+        let Some(name) = owner(e) else {
+            return err(e.pos, format!("{why}, so it needs an array that has a name: (let (TYPE[n]:name ..) ..)"));
+        };
+        match self.var(name).map(|i| &self.vars[i]) {
+            Some(Var { decl: None, now, .. }) if now.is_array() => err(e.pos, format!(
+                "{why}, but {name} is constant; declare it with a type in let to make it settable"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Makes an array that can be changed: with every element equal to `init`, or
+    /// a copy of it if it is an array. The elements take the registers right after
+    /// `reg`.
     fn make_array(
         &mut self, pos: Pos, reg: u16, (of, len): (Elem, Option<u32>), init: &Expr, name: &str,
     ) -> Result<(), Error> {
@@ -1227,7 +1395,16 @@ impl<'a> Gen<'a> {
             return err(pos, format!("how long is {name}? Write the length, for example {of}[10]:{name}"));
         };
         let v = self.expr(init, None)?;
-        self.fits(init.pos, &v, Ty::from_vm(of.into()), &format!("an element of {name}"))?;
+        match v.ty {
+            Ty::Array { of: have, .. } => {
+                let (have, need) = (Ty::elem(have), Ty::elem(of));
+                if !have.within(need) {
+                    return err(init.pos, format!("{name} holds {need}, but this array holds {have}"));
+                }
+                self.same_length(init.pos, name, len, &v.term, "this array")?;
+            }
+            _ => drop(self.fits(init.pos, &v, Ty::elem(of), &format!("an element of {name}"))?),
+        }
         let layout = ArrayRef::layout(of, len);
         let end = reg as usize + 1 + layout.slots();
         let Some(end) = u16::try_from(end).ok().filter(|&n| n < u16::MAX) else {
@@ -1239,14 +1416,28 @@ impl<'a> Gen<'a> {
         };
         let c = self.constant(pos, layout.0)?;
         self.emit(pos, Op::new(Code::Array, reg, reg + 1, c))?;
-        self.emit(pos, Op::new(Code::Fill, reg, v.reg, 0))?;
+        self.emit(pos, Op::new(if v.ty.is_array() { Code::Copy } else { Code::Fill }, reg, v.reg, 0))?;
         self.next = end;
         self.nregs = self.nregs.max(end);
         Ok(())
     }
 
+    /// Proves that an array has exactly as many elements as `want` needs.
+    fn same_length(&self, pos: Pos, want: &str, n: u32, len: &Lin, have: &str) -> Result<(), Error> {
+        let n = n as i128;
+        let same = match len.constant() {
+            Some(have) => have == n,
+            None => self.proves(&Fact::eq(len, &Lin::num(n)), EFFORT),
+        };
+        if same {
+            return Ok(());
+        }
+        let known = len.constant().map_or("not known".into(), |n| n.to_string());
+        err(pos, format!("the length of {want} is {n}, but the length of {have} is {known}"))
+    }
+
     /// Compiles the index of an element and proves that it exists.
-    fn index(&mut self, e: &Expr, name: &str, len: &Lin) -> Result<(u16, bool), Error> {
+    fn index(&mut self, e: &Expr, name: &Expr, len: &Lin) -> Result<(u16, bool), Error> {
         let (range, reg, i) = self.int(e, false, None)?;
         let Some(range) = range else { return Ok((reg, false)) };
         let goal = Fact::And(vec![Fact::le(&Lin::num(0), &i), Fact::lt(&i, len)]);
@@ -1269,22 +1460,28 @@ impl<'a> Gen<'a> {
     fn at(&mut self, pos: Pos, args: &[Expr], dst: Option<u16>) -> Result<Val, Error> {
         let [array, index] = args else { return err(pos, "expected (at array index)") };
         self.no_assignment(args)?;
-        let (name, from, of, len) = self.array(array)?;
-        let name = name.to_string();
+        if self.ghostly {
+            return err(pos, INSIDE);
+        }
         let mark = self.next;
-        let (i, runs) = self.index(index, &name, &len)?;
+        let Some((from, of, len)) = self.array(array)? else { return Ok(Self::never(self.dst(pos, dst)?)) };
+        let (i, runs) = self.index(index, array, &len)?;
         self.next = mark;
         let d = self.dst(pos, dst)?;
         self.emit(pos, Op::new(Code::Load, d, from, i))?;
-        let ty = Ty::from_vm(of.into());
-        Ok(if runs { Val { ty, reg: d, term: self.fresh(ty) } } else { Self::never(d) })
+        let ty = Ty::elem(of);
+        Ok(if runs { Val { ty, reg: d, term: self.fresh(ty), view: false } } else { Self::never(d) })
     }
 
     /// `(len array)`
     fn len(&mut self, pos: Pos, args: &[Expr], dst: Option<u16>) -> Result<Val, Error> {
         let [array] = args else { return err(pos, "expected (len array)") };
-        let (_, from, _, term) = self.array(array)?;
+        self.no_assignment(args)?;
+        let mark = self.next;
+        let array = self.array(array)?;
+        self.next = mark;
         let d = self.dst(pos, dst)?;
+        let Some((from, _, term)) = array else { return Ok(Self::never(d)) };
         let range = match term.constant() {
             Some(n) => {
                 self.load(pos, d, n as i64)?;
@@ -1295,7 +1492,63 @@ impl<'a> Gen<'a> {
                 ANY_LEN
             }
         };
-        Ok(Val { ty: Ty::Int(range), reg: d, term })
+        Ok(Val { ty: Ty::Int(range), reg: d, term, view: false })
+    }
+
+    /// `(slice array from to)`, `to` excluded. The same memory, not a copy.
+    fn slice(&mut self, pos: Pos, args: &[Expr], dst: Option<u16>) -> Result<Val, Error> {
+        let [array, from, to] = args else { return err(pos, "expected (slice array from to)") };
+        self.no_assignment(args)?;
+        let mark = self.next;
+        let v = self.expr(array, None)?;
+        let of = match v.ty {
+            Ty::Array { of, .. } => Some(of),
+            Ty::Never => None,
+            t => return err(array.pos, format!("{array} is {t}, not an array")),
+        };
+        let first = self.alloc(pos)?;
+        let (ra, _, a) = self.int(from, false, Some(first))?;
+        self.next = first + 1;
+        let second = self.alloc(pos)?;
+        let (rb, _, b) = self.int(to, false, Some(second))?;
+        self.next = mark;
+        let d = self.dst(pos, dst)?;
+        let (Some(of), Some(ra), Some(rb)) = (of, ra, rb) else { return Ok(Self::never(d)) };
+        let least = if ra.lo >= 0 { Fact::And(vec![]) } else { Fact::le(&Lin::num(0), &a) };
+        let (order, most) = (Fact::le(&a, &b), Fact::le(&b, &v.term));
+        if !self.proves(&Fact::And(vec![least.clone(), order.clone(), most]), EFFORT) {
+            let (ra, rb) = (Ty::Int(ra), Ty::Int(rb));
+            if !self.proves(&least, EFFORT) {
+                return err(from.pos, format!("cannot prove the slice starts inside {array}: the start can be {ra}"));
+            }
+            if !self.proves(&order, EFFORT) {
+                return err(pos, format!(
+                    "cannot prove the slice does not end before it starts: it goes from {ra} to {rb}. Test \
+                     it first: (if (<= {from} {to}) ..)"
+                ));
+            }
+            let end = v.term.constant().map_or(format!("(len {array})"), |n| n.to_string());
+            return err(to.pos, format!(
+                "cannot prove the slice ends inside {array}: the end can be {rb}, but must be at most \
+                 {end}. Test it first: (if (<= {to} (len {array})) ..)"
+            ));
+        }
+        self.emit(pos, Op::new(Code::Slice, d, v.reg, first))?;
+        let (ty, term) = self.length_known(of, b.plus(&a, -1));
+        Ok(Val { ty, reg: d, term, view: v.view })
+    }
+
+    /// The type and the length of an array that is `len` long.
+    fn length_known(&mut self, of: Elem, len: Option<Lin>) -> (Ty, Lin) {
+        let ty = Ty::array(of, len.as_ref().and_then(Lin::constant));
+        match len {
+            Some(n) if n.constant().is_some() => (ty, n),
+            _ => {
+                let t = self.fresh(ty);
+                self.facts.extend(len.map(|n| Fact::eq(&t, &n)));
+                (ty, t)
+            }
+        }
     }
 
     /// `(set (at array index) value)`
@@ -1303,12 +1556,13 @@ impl<'a> Gen<'a> {
         let [array, index] = place else { return err(pos, "expected (set (at array index) value)") };
         self.no_assignment(std::slice::from_ref(index))?;
         self.no_assignment(std::slice::from_ref(value))?;
-        let (name, to, of, len) = self.array(array)?;
-        let name = name.to_string();
+        let Some(name) = array.sym() else { return err(array.pos, "expected the name of an array") };
+        self.changeable(array, "set changes an element")?;
         let mark = self.next;
-        let (i, runs) = self.index(index, &name, &len)?;
+        let Some((to, of, len)) = self.array(array)? else { return Ok(Self::never(mark.min(self.nregs - 1))) };
+        let (i, runs) = self.index(index, array, &len)?;
         let v = self.expr(value, None)?;
-        self.fits(value.pos, &v, Ty::from_vm(of.into()), &format!("an element of {name}"))?;
+        self.fits(value.pos, &v, Ty::elem(of), &format!("an element of {name}"))?;
         self.emit(pos, Op::new(Code::Store, to, i, v.reg))?;
         self.next = mark;
         let reg = mark.min(self.nregs - 1);
@@ -1355,6 +1609,9 @@ impl<'a> Gen<'a> {
         }
         let mark = self.next;
         let top = self.code.len() as u16;
+        let arena = self.alloc(pos)?;
+        let grew = std::mem::take(&mut self.grows);
+        let mut release = false;
         let (exit, fact) = self.branch(cond, false)?;
         let before = self.state();
         let base = self.facts.len();
@@ -1365,10 +1622,15 @@ impl<'a> Gen<'a> {
                     self.must(e.pos, e, "invariant after an iteration")?;
                 }
             }
+            release = self.step(pos, arena)?;
             self.emit(pos, Op::new(Code::Back, top, 0, 0))?;
         }
         self.next = mark;
         self.land(exit);
+        if release {
+            self.insert(pos, top as usize, Op::new(Code::Mark, arena, 0, 0))?;
+        }
+        self.grows |= grew;
         self.facts.truncate(base);
         self.facts.push(fact.not());
         self.restore(&before);
@@ -1409,6 +1671,8 @@ impl<'a> Gen<'a> {
         self.forget(body);
         let before = self.state();
         let base = self.facts.len();
+        let arena = self.alloc(pos)?;
+        let grew = std::mem::take(&mut self.grows);
 
         let exit = self.emit(pos, Op::new(Code::JLe, end, i, 0))?;
         let top = self.code.len() as u16;
@@ -1428,8 +1692,13 @@ impl<'a> Gen<'a> {
             }
         }
         self.vars.pop();
+        let release = self.step(pos, arena)?;
         self.emit(pos, Op::new(Code::ForLoop, i, end, top))?;
         self.land(vec![exit]);
+        if release {
+            self.insert(pos, exit, Op::new(Code::Mark, arena, 0, 0))?;
+        }
+        self.grows |= grew;
 
         self.facts.truncate(base);
         self.restore(&before);
@@ -1447,11 +1716,111 @@ impl<'a> Gen<'a> {
         Ok(Self::nil(i))
     }
 
+    /// `(type:TYPE part ..)` makes a value of a type: a number or bool that surely
+    /// fits, an array of its elements, or text.
+    fn make(&mut self, pos: Pos, ty: &str, args: &[Expr], dst: Option<u16>) -> Result<Val, Error> {
+        if ty == "array" {
+            return err(pos, "an array of what? Write the type of its elements: (type:uint8[] 2 3 5 7)");
+        }
+        let want = Ty::parse(ty).or_else(|m| err(pos, m))?;
+        self.no_assignment(args)?;
+        match want {
+            _ if ty == "str" => self.text(pos, args, dst),
+            Ty::Array { of, len } => {
+                if let Some(n) = len.filter(|&n| n as usize != args.len()) {
+                    return err(pos, format!("{want} has {n} elements, but {} are given", args.len()));
+                }
+                self.list(pos, of, args, dst)
+            }
+            Ty::Nil => err(pos, "there are no values of type nil"),
+            _ => {
+                let [x] = args else { return err(pos, format!("type:{ty} needs one operand")) };
+                let v = self.expr(x, dst)?;
+                let ty = self.fits(x.pos, &v, want, "this")?;
+                Ok(Val { ty, ..v })
+            }
+        }
+    }
+
+    /// An array of the given elements.
+    fn list(&mut self, pos: Pos, of: Elem, args: &[Expr], dst: Option<u16>) -> Result<Val, Error> {
+        let (elem, name) = (Ty::elem(of), "an element");
+        let constant = |x: &Expr| match (&x.node, elem) {
+            (Node::Int(n), Ty::Int(r)) => Range::new(*n as i128, *n as i128).within(r).then_some(*n),
+            (Node::Sym(s), Ty::Bool) if s == "true" || s == "false" => Some((s == "true") as i64),
+            _ => None,
+        };
+        if let Some(values) = args.iter().map(constant).collect::<Option<Vec<_>>>() {
+            return self.literal(pos, of, values.into_iter(), dst);
+        }
+        let mark = self.next;
+        let mut dead = false;
+        for x in args {
+            let r = self.alloc(pos)?;
+            let v = self.expr(x, Some(r))?;
+            self.next = r + 1;
+            self.fits(x.pos, &v, elem, name)?;
+            dead |= v.ty == Ty::Never;
+        }
+        self.next = mark;
+        let d = self.dst(pos, dst)?;
+        let c = self.constant(pos, ArrayRef::layout(of, args.len() as u32).0)?;
+        self.emit(pos, Op::new(Code::Pack, d, mark, c))?;
+        self.grows = true;
+        let n = args.len() as i128;
+        let v = Val { ty: Ty::array(of, Some(n)), reg: d, term: Lin::num(n), view: false };
+        Ok(if dead { Self::never(d) } else { v })
+    }
+
+    /// Text put together from other texts and from numbers, written in decimal.
+    fn text(&mut self, pos: Pos, args: &[Expr], dst: Option<u16>) -> Result<Val, Error> {
+        if args.is_empty() {
+            return self.literal(pos, BYTE, [].into_iter(), dst);
+        }
+        let mark = self.next;
+        let mut dead = false;
+        let (mut len, mut unknown) = (Some(Lin::num(0)), 0);
+        for x in args {
+            let r = self.alloc(pos)?;
+            let v = self.expr(x, Some(r))?;
+            self.next = r + 1;
+            let n = match v.ty {
+                Ty::Never => {
+                    dead = true;
+                    continue;
+                }
+                Ty::Int(range) => {
+                    self.emit(x.pos, Op::new(Code::Digits, r, r, 0))?;
+                    self.grows = true;
+                    self.fresh(Ty::Int(digits(range)))
+                }
+                t if t.within(Ty::array(BYTE, None)) => v.term,
+                Ty::Bool => {
+                    return err(x.pos, format!("a bool has no text; choose one: (if {x} \"yes\" \"no\")"));
+                }
+                t => return err(x.pos, format!("text is made of other texts and numbers, but this is {t}")),
+            };
+            // Long sums are slow to work with, and no proof needs them.
+            unknown += n.constant().is_none() as u32;
+            len = len.filter(|_| unknown <= 16).and_then(|sum| sum.plus(&n, 1));
+        }
+        self.next = mark;
+        let d = self.dst(pos, dst)?;
+        self.join(pos, d, mark, BYTE, args.len() as u32)?;
+        // Longer than any array can be: the VM stops there.
+        let len = len.filter(|n| n.constant().is_none_or(|n| n <= ANY_LEN.hi));
+        let (ty, term) = self.length_known(BYTE, len);
+        Ok(if dead { Self::never(d) } else { Val { ty, reg: d, term, view: false } })
+    }
+
     /// `(wrap:intN x)`, `(clamp:TYPE x)`, `(check:TYPE x)`
     fn convert(
         &mut self, pos: Pos, head: &str, args: &[Expr], dst: Option<u16>,
     ) -> Result<Val, Error> {
         let (kind, ty) = head.split_once(':').unwrap_or((head, ""));
+        if kind == "type" {
+            return self.make(pos, ty, args, dst);
+        }
         if !matches!(kind, "wrap" | "clamp" | "check") {
             return err(pos, format!("unknown form {head}"));
         }
@@ -1508,37 +1877,39 @@ impl<'a> Gen<'a> {
             self.facts.push(Fact::Or(vec![same(&x), Fact::And(below), Fact::And(above)]));
             x
         };
-        Ok(Val { ty: Ty::Int(now), reg: d, term })
+        Ok(Val { ty: Ty::Int(now), reg: d, term, view: false })
     }
 
-    /// Passes an array to parameter `p` of `f`. Returns its length.
+    /// Passes an array to parameter `p` of `f`. Returns its length, or None if the
+    /// code does not get that far.
     fn pass_array(
-        &mut self, x: &Expr, to: u16, want: Ty, written: bool, (f, p): (&str, &str),
-    ) -> Result<Lin, Error> {
-        let (name, from, of, len) = self.array(x)?;
-        let Ty::Array { of: want_of, len: want_len } = want else { return Ok(len) };
-        let (have, need) = (Ty::from_vm(of.into()), Ty::from_vm(want_of.into()));
+        &mut self, x: &Expr, to: u16, want: (Elem, Option<u32>), written: bool, (f, p): (&str, &str),
+    ) -> Result<Option<Lin>, Error> {
+        let v = self.expr(x, Some(to))?;
+        let of = match v.ty {
+            Ty::Array { of, .. } => of,
+            Ty::Never => return Ok(None),
+            t => {
+                let want = Ty::Array { of: want.0, len: want.1 };
+                return err(x.pos, format!("{p} is {want}, but this value is {t}"));
+            }
+        };
+        let (have, need) = (Ty::elem(of), Ty::elem(want.0));
         if !have.within(need) {
-            return err(x.pos, format!("{p} holds {need}, but {name} holds {have}"));
+            return err(x.pos, format!("{p} holds {need}, but {x} holds {have}"));
         }
-        if written && !need.within(have) {
-            return err(x.pos, format!(
-                "{f} changes {p} and can put any {need} there, but {name} holds only {have}"
-            ));
-        }
-        if let Some(n) = want_len {
-            let n = n as i128;
-            let same = match len.constant() {
-                Some(have) => have == n,
-                None => self.proves(&Fact::eq(&len, &Lin::num(n)), EFFORT),
-            };
-            if !same {
-                let have = len.constant().map_or("not known".into(), |n| n.to_string());
-                return err(x.pos, format!("the length of {p} is {n}, but the length of {name} is {have}"));
+        if written {
+            self.changeable(x, &format!("{f} changes {p}"))?;
+            if !need.within(have) {
+                return err(x.pos, format!(
+                    "{f} changes {p} and can put any {need} there, but {x} holds only {have}"
+                ));
             }
         }
-        self.emit(x.pos, Op::new(Code::Mov, to, from, 0))?;
-        Ok(len)
+        if let Some(n) = want.1 {
+            self.same_length(x.pos, p, n, &v.term, &x.to_string())?;
+        }
+        Ok(Some(v.term))
     }
 
     fn call(
@@ -1565,8 +1936,11 @@ impl<'a> Gen<'a> {
         let mut env = Vec::new();
         for (k, (x, (p, want))) in args.iter().zip(&f.params).enumerate() {
             let r = if k == 0 { base } else { self.alloc(pos)? };
-            if want.is_array() {
-                let term = self.pass_array(x, r, *want, self.changes(name, k), (name, p))?;
+            if let Ty::Array { of, len } = *want {
+                let term = self.pass_array(x, r, (of, len), self.changes(name, k), (name, p))?;
+                self.next = r + 1;
+                dead |= term.is_none();
+                let term = term.unwrap_or_default();
                 env.push(Var { name: p.clone(), reg: r, decl: None, now: *want, term });
                 continue;
             }
@@ -1591,11 +1965,12 @@ impl<'a> Gen<'a> {
             self.must(pos, e, &format!("{name} requires"))?;
         }
         let ret = f.ret.get();
+        self.grows |= ret.is_array();
         if ret == Ty::Never {
             self.vars = vars;
             return Ok(Self::never(d));
         }
-        let mut v = Val { ty: ret, reg: d, term: self.fresh(ret) };
+        let mut v = Val { ty: ret, reg: d, term: self.fresh(ret), view: false };
         if v.ty != Ty::Nil {
             let var = Var { name: "result".into(), reg: d, decl: None, now: v.ty, term: v.term.clone() };
             self.vars.push(var);

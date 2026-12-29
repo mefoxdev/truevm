@@ -3,7 +3,7 @@
 
 use std::process::ExitCode;
 use truelisp::{Ty, MAIN};
-use truevm::{Host, Instance, Limits, Module, Sig, Type};
+use truevm::{Arg, Elem, Host, Instance, Limits, Module, Sig, Type, Value, View};
 
 const HELP: &str = "\
 tvm '(+ 1 2)'                    run code given on the command line
@@ -14,7 +14,11 @@ tvm dis FILE                     show bytecode
 
 options: --fuel N                instruction limit (default 100000000)
 
-Programs may use one host function: (extern nil:print int64:x)";
+Arguments: 5, true, or text for a parameter that takes str
+
+Programs may use two host functions:
+  (extern nil:print int64:x)     prints a number
+  (extern nil:show str:text)     prints text";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -43,7 +47,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     let out = option(&mut args, "-o")?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        [code] if code.trim_start().starts_with('(') => {
+        [code] if code.trim_start().starts_with(['(', '"']) => {
             let m = truelisp::compile(code).map_err(|e| e.to_string())?;
             if m.funcs.iter().any(|f| f.sig.name == MAIN) {
                 return exec(m, limits, MAIN, &[]);
@@ -93,27 +97,55 @@ fn load(file: &str) -> Result<Module, String> {
 }
 
 fn exec(m: Module, limits: Limits, func: &str, args: &[&str]) -> Result<(), String> {
-    let ret = m.funcs.iter().find(|f| f.sig.name == func).map(|f| f.sig.ret);
+    let sig = m.funcs.iter().find(|f| f.sig.name == func).map(|f| f.sig.clone());
+    let texts = |i: usize| sig.as_ref().is_some_and(|s| s.params.get(i).is_some_and(|&t| is_text(t)));
+    let mut bytes: Vec<Vec<u8>> = args.iter().map(|a| a.as_bytes().to_vec()).collect();
     let args = args
         .iter()
-        .map(|a| match *a {
-            "true" => Ok(1),
-            "false" => Ok(0),
-            a => a.parse::<i64>().map_err(|_| format!("{a} is not an int64 or bool")),
+        .zip(&mut bytes)
+        .enumerate()
+        .map(|(i, (a, bytes))| match *a {
+            _ if texts(i) => Ok(Arg::from(bytes)),
+            "true" => Ok(Arg::from(1)),
+            "false" => Ok(Arg::from(0)),
+            a => a.parse::<i64>().map(Arg::from).map_err(|_| format!("{a} is not an int64 or bool")),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let host = Host::new().grant("nil:print int64:x", |a| {
-        println!("{}", a[0]);
-        Ok(0)
-    })?;
+    let host = Host::new()
+        .grant("nil:print int64:x", |a| {
+            println!("{}", a[0]);
+            Ok(0)
+        })?
+        .grant_with("nil:show str:text", |a| {
+            if let [Value::Array(text)] = a {
+                println!("{}", text.text());
+            }
+            Ok(0)
+        })?;
     let mut vm = Instance::new(m, host, limits).map_err(|e| e.to_string())?;
-    let v = vm.call(func, &args).map_err(|t| format!("trap: {t}"))?;
-    match ret {
+    let v = vm.call_with(func, args).map_err(|t| format!("trap: {t}"))?;
+    match sig.map(|s| s.ret) {
         Some(Type::Bool) => println!("{} : bool", v == 1),
         Some(t @ Type::Int { .. }) => println!("{v} : {}", Ty::from_vm(t)),
+        Some(t @ Type::Array { .. }) => println!("{} : {}", array(vm.result(), is_text(t)), Ty::from_vm(t)),
         _ => {}
     }
     Ok(())
+}
+
+fn is_text(t: Type) -> bool {
+    matches!(t, Type::Array { of: Elem::Int { lo: 0, hi: 255 }, .. })
+}
+
+/// Bytes are shown as text if that is what they look like.
+fn array(a: View, text: bool) -> String {
+    let bytes = a.to_vec::<u8>().filter(|_| text);
+    let text = bytes.and_then(|b| String::from_utf8(b).ok()).filter(|t| !t.contains(|c: char| c.is_control() && c != '\n' && c != '\t'));
+    match text {
+        Some(t) => format!("{t:?}"),
+        None if a.holds_bools() => format!("{:?}", a.iter().map(|v| v == 1).collect::<Vec<_>>()),
+        None => format!("{:?}", a.iter().collect::<Vec<_>>()),
+    }
 }
 
 /// Lists functions, leaving out generated guards.

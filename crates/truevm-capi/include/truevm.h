@@ -87,29 +87,6 @@ TvmHost *tvm_host_new(void);
  * `user` is passed to `fn` as is and must outlive the instance. */
 TvmStatus tvm_host_grant(TvmHost *host, const char *sig, TvmHostFn fn, void *user, char **err);
 
-/* Only for a host that was never given to tvm_instance_new. */
-void tvm_host_free(TvmHost *host);
-
-/* --- Instances --- */
-
-typedef struct TvmLimits {
-    uint64_t fuel; /* upper bound on instructions per call */
-    size_t stack;  /* 8-byte slots, for variables and arrays */
-    size_t depth;  /* nested calls */
-} TvmLimits;
-
-TvmLimits tvm_default_limits(void);
-
-/* Links a module with a host. Takes ownership of `host` even on failure; NULL
- * grants nothing. The module can be freed or reused afterwards. `limits` may
- * be NULL for the defaults. */
-TvmStatus tvm_instance_new(const TvmModule *m, TvmHost *host, const TvmLimits *limits,
-                           TvmInstance **out, char **err);
-
-/* Calls a function by name. `result` may be NULL; nil gives 0. */
-TvmStatus tvm_call(TvmInstance *vm, const char *name, const int64_t *args, size_t nargs,
-                   int64_t *result, char **err);
-
 /* What a TvmArg holds: a number, or an array with elements of the given C type.
  * TVM_BOOL_ARRAY means one byte per element, 0 or 1. */
 typedef enum TvmKind {
@@ -131,6 +108,40 @@ typedef struct TvmArg {
     size_t len;     /* for arrays: how many elements */
 } TvmArg;
 
+/* The same for functions that take arrays or text: "nil:show str:text".
+ *
+ * The arrays are copies, valid only during the call; writing to them changes
+ * nothing. Their elements have the smallest C type that holds the script's type,
+ * unsigned if that has no negative numbers: `str` and `uint8[]` give
+ * TVM_UINT8_ARRAY. Text does not end in NUL and need not be valid UTF-8. */
+typedef int32_t (*TvmHostFnWith)(void *user, const TvmArg *args, size_t nargs, int64_t *result);
+TvmStatus tvm_host_grant_with(TvmHost *host, const char *sig, TvmHostFnWith fn, void *user,
+                              char **err);
+
+/* Only for a host that was never given to tvm_instance_new. */
+void tvm_host_free(TvmHost *host);
+
+/* --- Instances --- */
+
+typedef struct TvmLimits {
+    uint64_t fuel; /* upper bound on instructions per call */
+    size_t stack;  /* 8-byte slots, for variables and arrays */
+    size_t depth;  /* nested calls */
+} TvmLimits;
+
+TvmLimits tvm_default_limits(void);
+
+/* Links a module with a host. Takes ownership of `host` even on failure; NULL
+ * grants nothing. The module can be freed or reused afterwards. `limits` may
+ * be NULL for the defaults. */
+TvmStatus tvm_instance_new(const TvmModule *m, TvmHost *host, const TvmLimits *limits,
+                           TvmInstance **out, char **err);
+
+/* Calls a function by name. `result` may be NULL; nil gives 0, an array gives its
+ * length, see tvm_result. */
+TvmStatus tvm_call(TvmInstance *vm, const char *name, const int64_t *args, size_t nargs,
+                   int64_t *result, char **err);
+
 /* tvm_call for functions that take arrays.
  *
  * The script works on a copy that is erased when the call ends. On TVM_OK the
@@ -143,6 +154,11 @@ typedef struct TvmArg {
  * arrays while the call runs. */
 TvmStatus tvm_call_with(TvmInstance *vm, const char *name, const TvmArg *args, size_t nargs,
                         int64_t *result, char **err);
+
+/* The array that the last call returned, with elements chosen as for TvmHostFnWith.
+ * If it returned anything else or failed, `len` is 0. The memory belongs to the
+ * instance and is valid until the next tvm_call, tvm_call_with or tvm_result. */
+void tvm_result(const TvmInstance *vm, TvmArg *out);
 
 /* Fuel spent by the last call. */
 uint64_t tvm_fuel_used(const TvmInstance *vm);

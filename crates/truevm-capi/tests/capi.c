@@ -1,7 +1,9 @@
 /* Exercises the C API, misuse included. Build with -fsanitize=address. */
 #include <assert.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "truevm.h"
 
@@ -128,8 +130,84 @@ static void test_arrays(void) {
     tvm_instance_free(vm);
 }
 
+/* Collects what a script says, and checks how the arguments look. */
+static int32_t hear(void *user, const TvmArg *args, size_t nargs, int64_t *result) {
+    char *log = user;
+    assert(nargs == 2 && args[0].kind == TVM_UINT8_ARRAY && args[1].kind == TVM_NUMBER);
+    if (args[1].number == 13) return 7;
+    size_t used = strlen(log);
+    snprintf(log + used, 100 - used, "[%.*s]", (int)args[0].len, (const char *)args[0].data);
+    if (args[0].len) memset(args[0].data, 'x', args[0].len); /* only a copy */
+    *result = (int64_t)args[0].len;
+    return 0;
+}
+
+static int32_t kinds(void *user, const TvmArg *args, size_t nargs, int64_t *result) {
+    const int32_t want[] = {TVM_BOOL_ARRAY,  TVM_INT8_ARRAY,  TVM_UINT8_ARRAY,  TVM_INT16_ARRAY, TVM_UINT16_ARRAY,
+                            TVM_INT32_ARRAY, TVM_UINT32_ARRAY, TVM_INT64_ARRAY, TVM_INT64_ARRAY, TVM_UINT8_ARRAY};
+    assert(nargs == 10);
+    for (size_t i = 0; i < nargs; i++) assert(args[i].kind == want[i] && args[i].len == (i == 9 ? 0 : 2));
+    assert(((bool *)args[0].data)[1] && ((int8_t *)args[1].data)[1] == -100 && ((uint8_t *)args[2].data)[1] == 100);
+    assert(((int16_t *)args[3].data)[1] == -200 && ((uint16_t *)args[4].data)[1] == 60000);
+    assert(((int32_t *)args[5].data)[1] == -100000 && ((uint32_t *)args[6].data)[1] == 4000000000u);
+    assert(((int64_t *)args[7].data)[1] == 5000000000 && ((int64_t *)args[8].data)[1] == INT64_MIN);
+    (*(int *)user)++;
+    *result = 0;
+    return 0;
+}
+
+static void test_text(void) {
+    char *err, log[100] = "";
+    int64_t out;
+    int calls = 0;
+    TvmInstance *vm;
+    TvmModule *m = compile(
+        "(extern uint24:hear str:text uint8:n)"
+        "(extern nil:kinds bool[]:a int8[]:b uint7[]:c int9[]:d uint16[]:e int[-100000..5][]:f uint32[]:g uint33[]:h int64[]:i str:j)"
+        "(fn:say uint8:n (let (uint8[2]:a 104) (set (at a 1) 105) (hear a n) (hear (type:str a \" \" n) n) (hear \"\" n) a))"
+        "(fn:all (kinds (type:bool[] false true) (type:int8[] 1 -100) (type:uint7[] 1 100) (type:int9[] 1 -200)"
+        "  (type:uint16[] 1 60000) (type:int[-100000..5][] 1 -100000) (type:uint32[] 1 4000000000)"
+        "  (type:uint33[] 1 5000000000) (type:int64[] 1 -9223372036854775808) \"\"))"
+        "(fn:pair int16:x (type:int16[] x -2)) (fn:one 1)");
+    TvmHost *h = tvm_host_new();
+    expect(tvm_host_grant(h, "uint24:hear str:text uint8:n", add_user, NULL, &err), TVM_E_ARGUMENT, err, "takes an array");
+    expect(tvm_host_grant_with(h, "str:f", hear, NULL, &err), TVM_E_ARGUMENT, err, "cannot return an array");
+    expect(tvm_host_grant_with(h, "nil:f", NULL, NULL, &err), TVM_E_ARGUMENT, err, "NULL");
+    assert(tvm_host_grant_with(h, "uint24:hear str uint8", hear, log, NULL) == TVM_OK);
+    assert(tvm_host_grant_with(
+               h, "nil:kinds bool[] int8[] uint7[] int9[] uint16[] int[-100000..5][] uint32[] uint33[] int64[] str",
+               kinds, &calls, NULL) == TVM_OK);
+    assert(tvm_instance_new(m, h, NULL, &vm, NULL) == TVM_OK);
+    tvm_module_free(m);
+
+    TvmArg r;
+    int64_t n = 5;
+    assert(tvm_call(vm, "say", &n, 1, &out, &err) == TVM_OK && out == 2);
+    assert(strcmp(log, "[hi][hi 5][]") == 0);
+    tvm_result(vm, &r);
+    assert(r.kind == TVM_UINT8_ARRAY && r.len == 2 && memcmp(r.data, "hi", 2) == 0);
+    n = 13;
+    expect(tvm_call(vm, "say", &n, 1, &out, &err), TVM_TRAP_HOST, err, "code 7");
+    tvm_result(vm, &r);
+    assert(r.len == 0);
+    n = 300;
+    assert(tvm_call(vm, "pair", &n, 1, &out, NULL) == TVM_OK && out == 2);
+    tvm_result(vm, &r);
+    assert(r.kind == TVM_INT16_ARRAY && ((int16_t *)r.data)[0] == 300 && ((int16_t *)r.data)[1] == -2);
+    assert(tvm_call(vm, "one", NULL, 0, &out, NULL) == TVM_OK && out == 1);
+    tvm_result(vm, &r);
+    assert(r.len == 0);
+    if (tvm_call(vm, "all", NULL, 0, NULL, &err) != TVM_OK) puts(err), abort();
+    assert(calls == 1);
+    tvm_result(vm, NULL);
+    tvm_result(NULL, &r);
+    assert(r.len == 0);
+    tvm_instance_free(vm);
+}
+
 int main(void) {
     test_arrays();
+    test_text();
     char *err;
     int64_t out = -1;
     assert(tvm_abi_version() == TVM_ABI_VERSION);

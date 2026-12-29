@@ -3,6 +3,7 @@ use crate::{err, Error, Pos};
 #[derive(Clone, Debug)]
 pub enum Node {
     Int(i64),
+    Str(String),
     Sym(String),
     List(Vec<Expr>),
 }
@@ -37,6 +38,10 @@ impl std::fmt::Display for Expr {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match &self.node {
             Node::Int(n) => write!(f, "{n}"),
+            Node::Str(s) => {
+                let s = s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\t', "\\t");
+                write!(f, "\"{s}\"")
+            }
             Node::Sym(s) => write!(f, "{s}"),
             Node::List(l) => {
                 write!(f, "(")?;
@@ -81,10 +86,37 @@ pub fn read(src: &str) -> Result<Vec<Expr>, Error> {
                 Some((pos, items)) => Expr { pos, node: Node::List(items) },
                 None => return err(at, "unexpected )"),
             },
+            '"' => {
+                let mut s = String::new();
+                loop {
+                    let Some(c) = chars.next_if(|&c| c != '\n') else {
+                        return err(at, "this \" is never closed; a new line inside is written \\n");
+                    };
+                    let here = pos;
+                    pos.col += 1;
+                    s.push(match c {
+                        '"' => break,
+                        '\\' => {
+                            pos.col += 1;
+                            match chars.next_if(|&c| c != '\n') {
+                                Some('n') => '\n',
+                                Some('t') => '\t',
+                                Some(c @ ('"' | '\\')) => c,
+                                _ => return err(here, "after \\ in a string comes \", \\, n or t"),
+                            }
+                        }
+                        c => c,
+                    });
+                }
+                if chars.peek().is_some_and(|&c| !c.is_whitespace() && !matches!(c, ')' | ';')) {
+                    return err(pos, "expected a space after the string");
+                }
+                Expr { pos: at, node: Node::Str(s) }
+            }
             c => {
                 let mut s = String::from(c);
                 while let Some(c) =
-                    chars.next_if(|&c| !c.is_whitespace() && !matches!(c, '(' | ')' | ';'))
+                    chars.next_if(|&c| !c.is_whitespace() && !matches!(c, '(' | ')' | ';' | '"'))
                 {
                     s.push(c);
                     pos.col += 1;

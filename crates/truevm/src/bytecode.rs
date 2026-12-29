@@ -17,6 +17,7 @@ macro_rules! codes {
 codes!(
     LdI, LdK, Mov, Add, Sub, Mul, Div, Rem, AddI, Lt, Le, Eq, Ne, Jmp, Jz, Jnz, JLt, JLe, JEq,
     JNe, Back, ForLoop, WrapS, WrapU, Clamp, Check, Call, Host, Ret, Array, Fill, Load, Store, Len,
+    Copy, Slice, Same, Pack, Join, Digits, Mark, Release, Keep,
 );
 
 /// One instruction, 8 bytes.
@@ -76,18 +77,22 @@ impl From<Elem> for Type {
     }
 }
 
-/// An array as a register sees it. Elements are packed into 8-byte slots of the
-/// register stack, 1, 2, 4, .. or 64 bits each, and never cross a slot.
+/// An array, or a part of one, as a register sees it. Elements are packed into
+/// 8-byte slots of the register stack, 1, 2, 4, .. or 64 bits each, and never
+/// cross a slot.
 ///
 /// The register holds: bits 0..24 length, 24..27 log2 of the element's size in
-/// bits, 27 set for signed elements, 32..64 the first slot. A constant with zero
-/// in place of the slot describes an array yet to be made. Registers are not
-/// trusted, so every access checks both the length and the stack.
+/// bits, 27 set for signed elements, 28..64 the place of the first element: how
+/// many elements of this size would fit below it. A constant with zero in place
+/// of the last describes an array yet to be made. Registers are not trusted, so
+/// every access checks both the length and the stack.
 #[derive(Clone, Copy)]
 pub struct ArrayRef(pub i64);
 
 impl ArrayRef {
     pub const MAX_LEN: u32 = (1 << 24) - 1;
+    /// More slots than this could not be told apart in an array of bools.
+    pub(crate) const MAX_SLOTS: usize = 1 << 30;
 
     /// Describes `len` elements stored in the fewest bits that can hold them.
     pub fn layout(of: Elem, len: u32) -> ArrayRef {
@@ -103,8 +108,20 @@ impl ArrayRef {
     pub(crate) fn is_layout(self) -> bool {
         self.0 >> 28 == 0 && self.log() <= 6 && self.len() > 0
     }
-    pub(crate) fn at(self, slot: usize) -> ArrayRef {
-        ArrayRef(self.0 | (slot as i64) << 32)
+    /// The described array, placed at a slot.
+    pub fn at(self, slot: usize) -> ArrayRef {
+        ArrayRef(self.0 & 0xFFF_FFFF | (slot as i64) << (6 - self.log().min(6)) << 28)
+    }
+    /// The same kind of elements in another number, not placed yet.
+    pub(crate) fn resized(self, len: i64) -> Option<ArrayRef> {
+        let fits = (0..=Self::MAX_LEN as i64).contains(&len);
+        fits.then_some(ArrayRef(self.0 & 0xF00_0000 | len))
+    }
+    /// Elements `from..to`; None if they are not all there.
+    pub(crate) fn slice(self, from: i64, to: i64) -> Option<ArrayRef> {
+        let place = self.place().wrapping_add(from as u64);
+        let part = self.0 & 0xF00_0000 | to.wrapping_sub(from) | (place << 28) as i64;
+        (0 <= from && from <= to && to <= self.len()).then_some(ArrayRef(part))
     }
     #[inline(always)]
     pub(crate) fn len(self) -> i64 {
@@ -115,19 +132,32 @@ impl ArrayRef {
         (self.0 >> 24) as u32 & 7
     }
     #[inline(always)]
-    fn first(self) -> usize {
-        (self.0 as u64 >> 32) as usize
+    fn place(self) -> u64 {
+        self.0 as u64 >> 28
     }
-    /// How many slots the elements take.
+    fn first(self) -> usize {
+        (self.place() << self.log() >> 6) as usize
+    }
+    /// The first slot after the last element.
+    pub(crate) fn end(self) -> usize {
+        ((self.place() + self.len() as u64) << self.log()).div_ceil(64) as usize
+    }
+    /// Compares the places of two arrays with elements of one size.
+    pub(crate) fn is_before(self, o: ArrayRef) -> bool {
+        self.place() < o.place()
+    }
+    /// How many slots the elements take when the first one starts a slot.
     pub fn slots(self) -> usize {
         ((self.len() as usize) << self.log()).div_ceil(64)
     }
     /// The slots of the whole array, if the stack has them.
-    pub(crate) fn all(self, stack: &mut [i64]) -> Option<&mut [i64]> {
-        stack.get_mut(self.first()..self.first().checked_add(self.slots())?)
+    /// `base` is where in the stack the slice begins.
+    pub(crate) fn all(self, stack: &mut [i64], base: usize) -> Option<&mut [i64]> {
+        let first = self.first().checked_sub(base)?;
+        stack.get_mut(first..first + self.slots())
     }
     /// One slot filled with copies of `v`.
-    pub(crate) fn pattern(self, v: i64) -> i64 {
+    pub fn pattern(self, v: i64) -> i64 {
         (self.log()..6).fold(v, |v, log| {
             let bits = 1 << log;
             let low = v & ((1 << bits) - 1);
@@ -137,9 +167,9 @@ impl ArrayRef {
     /// The slot of element `i`, its first bit there and the bits it lacks to 64.
     #[inline(always)]
     fn find(self, i: i64) -> (usize, u32, u32) {
-        let bit = (i as u64) << self.log();
+        let bit = (self.place() + i as u64) << self.log();
         let spare = 64u32.wrapping_sub(1 << self.log());
-        (self.first().wrapping_add((bit >> 6) as usize), bit as u32 & 63, spare & 63)
+        ((bit >> 6) as usize, bit as u32 & 63, spare & 63)
     }
     /// Element `i`; None if there is no such element.
     #[inline(always)]
@@ -151,14 +181,15 @@ impl ArrayRef {
         let up = (stack.get(slot)? >> bit) << spare;
         Some(if self.0 & 1 << 27 != 0 { up >> spare } else { (up as u64 >> spare) as i64 })
     }
+    /// `base` is where in the stack the slice begins.
     #[inline(always)]
-    pub(crate) fn store(self, stack: &mut [i64], i: i64, v: i64) -> Option<()> {
+    pub fn store(self, stack: &mut [i64], base: usize, i: i64, v: i64) -> Option<()> {
         if i as u64 >= self.len() as u64 {
             return None;
         }
         let (slot, bit, spare) = self.find(i);
         let mask = u64::MAX >> spare << bit;
-        let place = stack.get_mut(slot)?;
+        let place = stack.get_mut(slot.wrapping_sub(base))?;
         *place = (*place as u64 & !mask | (v as u64) << bit & mask) as i64;
         Some(())
     }
@@ -211,7 +242,7 @@ impl FromStr for Type {
     type Err = String;
 
     /// Parses `bool`, `nil`, `intN`, `uintN`, `int[lo..hi]`, and arrays of them:
-    /// `T[n]` or `T[]`.
+    /// `T[n]` or `T[]`. `str` is another name for `uint8[]`.
     fn from_str(s: &str) -> Result<Type, String> {
         let brackets = s.strip_suffix(']').and_then(|r| r.rsplit_once('['));
         if let Some((of, len)) = brackets.filter(|(_, n)| !n.contains("..")) {
@@ -234,7 +265,9 @@ impl FromStr for Type {
             Ok(n) if (1..=max).contains(&n) && !digits.starts_with(['0', '+']) => Ok(n),
             _ => Err(format!("{s}: width must be between 1 and {max}")),
         };
-        if s == "bool" {
+        if s == "str" {
+            Ok(Type::Array { of: Elem::Int { lo: 0, hi: 255 }, len: None })
+        } else if s == "bool" {
             Ok(Type::Bool)
         } else if s == "nil" {
             Ok(Type::Nil)
@@ -280,11 +313,10 @@ impl FromStr for Sig {
         };
         let param = |w: &str| match w.split(':').next().unwrap_or(w).parse()? {
             Type::Nil => Err("a parameter cannot have type nil".to_string()),
-            Type::Array { .. } => Err(NO_HOST_ARRAYS.to_string()),
             t => Ok(t),
         };
         if let Type::Array { .. } = ret {
-            return Err(NO_HOST_ARRAYS.to_string());
+            return Err(NO_HOST_RETURN.to_string());
         }
         Ok(Sig { name, params: words.map(param).collect::<Result<_, _>>()?, ret })
     }
@@ -303,6 +335,9 @@ pub struct Func {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Module {
     pub consts: Vec<i64>,
+    /// Slots that lie at the bottom of the stack and never change: the elements of
+    /// constant arrays. A reference to one is an ordinary constant.
+    pub data: Vec<i64>,
     pub ranges: Vec<(i64, i64)>,
     pub hosts: Vec<Sig>,
     pub funcs: Vec<Func>,
@@ -317,10 +352,10 @@ impl fmt::Display for DecodeError {
     }
 }
 
-/// Arrays cross the host boundary only as arguments of a call into the script.
-pub(crate) const NO_HOST_ARRAYS: &str = "a host function cannot take or return an array yet";
+/// The host reads the script's arrays and has nowhere to put its own.
+pub(crate) const NO_HOST_RETURN: &str = "a host function cannot return an array";
 
-const MAGIC: &[u8; 4] = b"TVM1";
+const MAGIC: &[u8; 4] = b"TVM2";
 const NO_GUARD: u16 = u16::MAX;
 
 impl Module {
@@ -354,6 +389,8 @@ impl Module {
         let o = &mut MAGIC.to_vec();
         n(o, self.consts.len());
         self.consts.iter().for_each(|c| o.extend(c.to_le_bytes()));
+        n(o, self.data.len());
+        self.data.iter().for_each(|c| o.extend(c.to_le_bytes()));
         n(o, self.ranges.len());
         for (lo, hi) in &self.ranges {
             o.extend(lo.to_le_bytes());
@@ -387,6 +424,9 @@ impl Module {
         let mut m = Module::default();
         for _ in 0..r.n()? {
             m.consts.push(r.i64()?);
+        }
+        for _ in 0..r.n()? {
+            m.data.push(r.i64()?);
         }
         for _ in 0..r.n()? {
             m.ranges.push((r.i64()?, r.i64()?));

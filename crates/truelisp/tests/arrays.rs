@@ -177,7 +177,7 @@ fn passing_an_array() {
     ok(&format!("{four} (fn:g int8[]:b (if (= (len b) 4) (f b) 0))"));
     fails(&format!("{four} (let (int8[5]:b 0) (f b))"), "the length of a is 4, but the length of b is 5");
     fails(&format!("{four} (fn:g int8[]:b (f b))"), "the length of b is not known");
-    fails(&format!("{four} (f 5)"), "expected the name of an array");
+    fails(&format!("{four} (f 5)"), "a is int8[4], but this value is int4 [5..5]");
     // One array under two names: still nothing false can be concluded.
     let two = "(fn:f int8[2]:a int8[2]:b (let (x (at a 0)) (set (at b 0) 5) (prove (= x 5))))";
     fails(two, "cannot prove");
@@ -200,14 +200,20 @@ fn operands_cannot_change_an_array() {
 }
 
 #[test]
-fn an_array_is_not_a_value() {
+fn an_array_is_not_a_number() {
     let with = |body: &str| format!("(let (int8[2]:a 0 int8:x 0) {body})");
-    for bad in ["a", "(+ a 1)", "(let (b a) 1)", "(if true a a)", "(= a a)", "(set x a)", "(at a a)"] {
-        fails(&with(bad), "a is an array, not a value");
+    for bad in ["(+ a 1)", "(wrap:int8 a)", "(at a a)", "(for i 0 a 1)", "(slice a 0 a)"] {
+        fails(&with(bad), "expected an integer, found an array, int8[2]: take an element with (at a i)");
     }
+    fails(&with("(set x a)"), "x is int8, but this value can be int8[2]");
+    fails(&with("(let (int8:y a) 1)"), "y is int8, but this value can be int8[2]");
+    fails(&with("(if a 1 2)"), "a condition must be bool, found int8[2]");
+    fails(&with("(= a x)"), "= cannot compare int8[2] with int1 [0..0]");
+    fails(&with("(< a a)"), "< cannot compare int8[2]");
+    fails(&with("(if (= (at a 0) 0) a x)"), "branches have different types: int8[2] and int1 [0..0]");
     fails(&with("(set a 1)"), "set one element");
     fails(&with("(at x 0)"), "x is int1 [0..0], not an array");
-    fails(&with("(at (do a) 0)"), "expected the name of an array");
+    fails(&with("(set (at (do a) 0) 1)"), "expected the name of an array");
     fails(&with("(at b 0)"), "unknown name b");
     fails(&with("a[1]"), "an element is written (at a 1)");
     fails(&with("(at a)"), "expected (at array index)");
@@ -217,8 +223,7 @@ fn an_array_is_not_a_value() {
     fails("(let (int8[]:a 0) 1)", "how long is a?");
     fails("(let (int8[4000000]:a 0) 1)", "a is too big");
     fails("(let (int8[4]:a 200) 1)", "an element of a is int8");
-    fails("(extern nil:show int8[4]:a)", "extern cannot take or return an array yet");
-    fails("(extern int8[4]:show)", "extern cannot take or return an array yet");
+    fails("(extern int8[4]:show)", "extern cannot return an array");
 }
 
 #[test]
@@ -234,7 +239,8 @@ fn array_types_are_text() {
         let e = bad.parse::<Type>().unwrap_err();
         assert!(e.contains(why), "{bad}: {e}");
     }
-    assert!("nil:f uint8[4]".parse::<Sig>().is_err() && "uint8[4]:f".parse::<Sig>().is_err());
+    assert!("nil:f uint8[4]".parse::<Sig>().is_ok() && "uint8[4]:f".parse::<Sig>().is_err());
+    assert_eq!("str".parse::<Type>(), "uint8[]".parse::<Type>());
 }
 
 #[test]
@@ -277,7 +283,8 @@ fn hand_made_bytecode_stays_in_its_stack() {
     };
     let ret = Op::new(Code::Ret, 0, 0, 0);
     let make = Op::new(Code::Array, 2, 3, 0);
-    let run = |code: Vec<Op>, a, b| link(vec![bytes], 5, code).unwrap().call("f", &[a, b]);
+    let two = ArrayRef::layout(Elem::Int { lo: 0, hi: 255 }, 2).0;
+    let run = |code: Vec<Op>, a, b| link(vec![bytes, two], 5, code).unwrap().call("f", &[a, b]);
 
     // An honest array with a dishonest index.
     let load = vec![make, Op::new(Code::Load, 0, 2, 0), ret];
@@ -291,11 +298,15 @@ fn hand_made_bytecode_stays_in_its_stack() {
     }
     // A number that pretends to be an array.
     let mut r = Rng(0x9E37_79B9_7F4A_7C15);
-    for n in 0..200_000u64 {
+    for n in 0..100_000u64 {
         let fake = r.n(u64::MAX) as i64 >> (n % 64);
         let fake = if n % 3 == 0 { fake & 0x3F_0FFF_FFFF } else { fake };
         let i = r.n(u64::MAX) as i64 >> (r.n(64));
-        for op in [Op::new(Code::Load, 0, 0, 1), Op::new(Code::Store, 0, 1, 1), Op::new(Code::Fill, 0, 1, 0), Op::new(Code::Len, 0, 0, 0)] {
+        for op in [
+            Op::new(Code::Load, 0, 0, 1), Op::new(Code::Store, 0, 1, 1), Op::new(Code::Fill, 0, 1, 0), Op::new(Code::Len, 0, 0, 0),
+            Op::new(Code::Copy, 0, 1, 0), Op::new(Code::Same, 0, 0, 1), Op::new(Code::Slice, 0, 0, 1), Op::new(Code::Keep, 0, 1, 0),
+            Op::new(Code::Release, 0, 0, 0), Op::new(Code::Join, 0, 0, 1), Op::new(Code::Digits, 0, 0, 0), Op::new(Code::Pack, 0, 0, 1),
+        ] {
             let _ = run(vec![op, ret], fake, i);
         }
     }
@@ -310,9 +321,10 @@ fn hand_made_bytecode_stays_in_its_stack() {
     // Signatures the VM does not support.
     let array = Type::Array { of: Elem::Bool, len: Some(2) };
     let sig = |params, ret| Sig { name: "g".into(), params, ret };
-    for s in [sig(vec![array], Type::Nil), sig(vec![], array)] {
-        let m = Module { hosts: vec![s], ..Module::default() };
-        assert!(matches!(Instance::new(m, Host::new(), Limits::default()), Err(LinkError::Verify(_))));
+    let m = Module { hosts: vec![sig(vec![], array)], ..Module::default() };
+    assert!(matches!(Instance::new(m, Host::new(), Limits::default()), Err(LinkError::Verify(_))));
+    for op in [Op::new(Code::Pack, 0, 4, 1), Op::new(Code::Join, 0, 4, 1), Op::new(Code::Join, 0, 0, 2), Op::new(Code::Slice, 0, 0, 4), Op::new(Code::Keep, 0, 5, 0)] {
+        assert!(rejected(vec![bytes, two], 5, op), "{op:?}");
     }
 }
 
