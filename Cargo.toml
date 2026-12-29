@@ -6,9 +6,8 @@ members = ["crates/truevm", "crates/truelisp", "crates/tvm", "crates/truevm-capi
 [workspace.metadata]
 repository = "truevm"
 
-# With an additional permission, see LICENSE-EXCEPTION.md.
 [workspace.package]
-license = "AGPL-3.0-or-later"
+license = "BSD-2-Clause"
 
 [profile.release]
 opt-level = 3
