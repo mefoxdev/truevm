@@ -57,6 +57,16 @@ pub enum Elem {
     Int { lo: i64, hi: i64 },
 }
 
+impl Elem {
+    /// The smallest and the largest value.
+    pub(crate) fn range(self) -> (i64, i64) {
+        match self {
+            Elem::Bool => (0, 1),
+            Elem::Int { lo, hi } => (lo, hi),
+        }
+    }
+}
+
 impl From<Elem> for Type {
     fn from(e: Elem) -> Type {
         match e {
@@ -81,10 +91,7 @@ impl ArrayRef {
 
     /// Describes `len` elements stored in the fewest bits that can hold them.
     pub fn layout(of: Elem, len: u32) -> ArrayRef {
-        let (lo, hi) = match of {
-            Elem::Bool => (0, 1),
-            Elem::Int { lo, hi } => (lo, hi),
-        };
+        let (lo, hi) = of.range();
         let fits = |bits: u32| match lo < 0 {
             true => i64::MIN >> (64 - bits) <= lo && hi <= i64::MAX >> (64 - bits),
             false => bits == 64 || hi >> bits == 0,
@@ -310,7 +317,7 @@ impl fmt::Display for DecodeError {
     }
 }
 
-/// Numbers are the only values that cross the host boundary so far.
+/// Arrays cross the host boundary only as arguments of a call into the script.
 pub(crate) const NO_HOST_ARRAYS: &str = "a host function cannot take or return an array yet";
 
 const MAGIC: &[u8; 4] = b"TVM1";

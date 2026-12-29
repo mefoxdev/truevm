@@ -1,4 +1,5 @@
 use crate::bytecode::{ArrayRef, Code, Module, Op, Sig, Type};
+use crate::lend::{check_out, copy_in, copy_out, Arg};
 use crate::verify::{verify, VerifyError};
 use std::fmt;
 
@@ -14,8 +15,9 @@ pub enum Trap {
     Requires(String),
     NoSuchFunction(String),
     WrongArgCount { expected: usize, got: usize },
-    /// The host called a function that takes an array.
-    NeedsArray(String),
+    /// The host passed a number for an array, or the other way round, or an array
+    /// of a different length. `got` is the length, None for a number.
+    WrongArg { position: usize, expected: Type, got: Option<usize> },
     Host(String),
 }
 
@@ -31,8 +33,12 @@ impl fmt::Display for Trap {
             Trap::WrongArgCount { expected, got } => {
                 write!(f, "expected {expected} arguments, got {got}")
             }
-            Trap::NeedsArray(n) => {
-                write!(f, "{n} takes an array, so only the script itself can call it")
+            Trap::WrongArg { position, expected, got } => {
+                write!(f, "argument {position} must be {expected}, but it is ")?;
+                match got {
+                    Some(len) => write!(f, "an array of {len}"),
+                    None => write!(f, "a number"),
+                }
             }
             Trap::Host(m) => write!(f, "host error: {m}"),
         }
@@ -117,6 +123,8 @@ pub struct Instance {
     hosts: Vec<HostFn>,
     limits: Limits,
     stack: Vec<i64>,
+    /// How much of the stack was used: above it there are only zeros.
+    top: usize,
     fuel_left: u64,
 }
 
@@ -138,7 +146,7 @@ impl Instance {
         }
         // References to arrays have 32 bits for a slot.
         let slots = limits.stack.min(u32::MAX as usize);
-        Ok(Instance { module, hosts, limits, stack: vec![0; slots], fuel_left: limits.fuel })
+        Ok(Instance { module, hosts, limits, stack: vec![0; slots], top: 0, fuel_left: limits.fuel })
     }
 
     pub fn module(&self) -> &Module {
@@ -152,7 +160,31 @@ impl Instance {
 
     /// Calls a function by name. Bools are 0 and 1; a nil result is 0.
     pub fn call(&mut self, name: &str, args: &[i64]) -> Result<i64, Trap> {
+        self.call_with(name, args.iter().map(|&v| Arg::Number(v)))
+    }
+
+    /// `call` for functions that take arrays. The script works on copies, and
+    /// the host's arrays change only if the call returns `Ok`.
+    ///
+    /// `vm.call_with("tick", [5.into(), (&mut screen).into()])`
+    pub fn call_with<'a>(
+        &mut self, name: &str, args: impl IntoIterator<Item = Arg<'a>>,
+    ) -> Result<i64, Trap> {
         self.fuel_left = self.limits.fuel;
+        self.wipe(); // something is left only if a host function panicked
+        let r = self.enter(name, args.into_iter().collect());
+        self.wipe();
+        r
+    }
+
+    /// Nothing survives a call, not even for hand-made bytecode that reads
+    /// registers it has never written.
+    fn wipe(&mut self) {
+        self.stack[..self.top].fill(0);
+        self.top = 0;
+    }
+
+    fn enter(&mut self, name: &str, mut args: Vec<Arg>) -> Result<i64, Trap> {
         let id = self
             .module
             .funcs
@@ -160,36 +192,75 @@ impl Instance {
             .position(|f| f.sig.name == name)
             .ok_or_else(|| Trap::NoSuchFunction(name.into()))?;
         let f = &self.module.funcs[id];
-        if f.sig.params.iter().any(|t| matches!(t, Type::Array { .. })) {
-            return Err(Trap::NeedsArray(name.into()));
-        }
         if args.len() != f.sig.params.len() {
             return Err(Trap::WrongArgCount { expected: f.sig.params.len(), got: args.len() });
         }
-        check_all(&f.sig.params, args)?;
-        let ret = f.sig.ret;
-        if let Some(g) = f.guard {
-            if self.run(g as usize, args)? != 1 {
+        // What the first registers will hold. Arrays go below the first frame.
+        let mut regs = Vec::with_capacity(args.len());
+        for (i, (arg, &expected)) in args.iter().zip(&f.sig.params).enumerate() {
+            let wrong = |got| Err(Trap::WrongArg { position: i + 1, expected, got });
+            regs.push(match (arg, expected) {
+                (Arg::Number(_), Type::Array { .. }) => return wrong(None),
+                (&Arg::Number(v), t) => {
+                    check_all(&[t], &[v])?;
+                    v
+                }
+                (Arg::Array(a), Type::Array { of, len }) => {
+                    let n = a.length();
+                    if len.is_some_and(|len| len as usize != n) {
+                        return wrong(Some(n));
+                    }
+                    let n = u32::try_from(n).ok().filter(|&n| n <= ArrayRef::MAX_LEN);
+                    let copy = ArrayRef::layout(of, n.ok_or(Trap::StackOverflow)?).at(self.top);
+                    if copy.slots() > self.stack.len() - self.top {
+                        return Err(Trap::StackOverflow);
+                    }
+                    self.top += copy.slots();
+                    copy_in(&**a, of, copy, &mut self.stack)?;
+                    copy.0
+                }
+                (Arg::Array(a), _) => return wrong(Some(a.length())),
+            });
+        }
+        let (ret, guard, base) = (f.sig.ret, f.guard, self.top);
+        if let Some(g) = guard {
+            if self.run(g as usize, &regs, base)? != 1 {
                 return Err(Trap::Requires(name.into()));
             }
         }
-        let v = self.run(id, args)?;
+        let mut v = self.run(id, &regs, base)?;
         if ret == Type::Nil {
-            return Ok(0);
+            v = 0;
+        } else {
+            check_all(&[ret], &[v])?;
         }
-        check_all(&[ret], &[v])?;
+        // First make sure that everything fits, then change the host's memory.
+        let mut lent: Vec<_> = args
+            .iter_mut()
+            .zip(&self.module.funcs[id].sig.params)
+            .zip(&regs)
+            .filter_map(|((arg, &t), &r)| match (arg, t) {
+                (Arg::Array(a), Type::Array { of, .. }) => Some((a, of, ArrayRef(r))),
+                _ => None,
+            })
+            .collect();
+        lent.iter().try_for_each(|(a, of, copy)| check_out(&***a, *of, *copy, &self.stack))?;
+        lent.iter_mut().for_each(|(a, _, copy)| copy_out(&mut ***a, *copy, &self.stack));
         Ok(v)
     }
 
-    fn run(&mut self, id: usize, args: &[i64]) -> Result<i64, Trap> {
+    /// Runs a function with its frame at `base`.
+    fn run(&mut self, id: usize, args: &[i64], base: usize) -> Result<i64, Trap> {
         let m = &self.module;
-        if m.funcs[id].nregs as usize > self.stack.len() {
+        let end = base + m.funcs[id].nregs as usize;
+        if end > self.stack.len() {
             return Err(Trap::StackOverflow);
         }
-        self.stack[..args.len()].copy_from_slice(args);
+        self.top = self.top.max(end);
+        self.stack[base..base + args.len()].copy_from_slice(args);
         let stack = &mut self.stack[..];
         let mut code: &[Op] = &m.funcs[id].code;
-        let (mut pc, mut fp) = (0usize, 0usize);
+        let (mut pc, mut fp) = (0usize, base);
         // Callers to return to: code, pc and frame base.
         let mut frames: Vec<(&[Op], usize, usize)> = Vec::new();
         let max_depth = self.limits.depth;
@@ -304,10 +375,16 @@ impl Instance {
                 Code::Call => {
                     let f = &m.funcs[op.a as usize];
                     let base = fp + op.b as usize;
-                    if frames.len() >= max_depth
-                        || base + f.nregs as usize > stack.len()
-                    {
+                    let end = base + f.nregs as usize;
+                    if frames.len() >= max_depth {
                         tri!(Err(Trap::StackOverflow));
+                    }
+                    // Rare: the stack has never been this deep in this call.
+                    if end > self.top {
+                        if end > stack.len() {
+                            tri!(Err(Trap::StackOverflow));
+                        }
+                        self.top = end;
                     }
                     burn!(f.code.len());
                     frames.push((code, pc, fp));
@@ -339,7 +416,8 @@ impl Instance {
                 Code::Fill => {
                     let (array, value) = (ArrayRef(r!(op.a)), r!(op.b));
                     burn!(array.slots());
-                    match array.all(stack) {
+                    // Only below `top`: the rest would not be wiped.
+                    match array.all(&mut stack[..self.top]) {
                         Some(slots) => slots.fill(array.pattern(value)),
                         None => tri!(Err(Trap::OutOfRange { value: array.len() })),
                     }
@@ -353,7 +431,7 @@ impl Instance {
                 }
                 Code::Store => {
                     let (i, v) = (r!(op.b), r!(op.c));
-                    if ArrayRef(r!(op.a)).store(stack, i, v).is_none() {
+                    if ArrayRef(r!(op.a)).store(&mut stack[..self.top], i, v).is_none() {
                         tri!(Err(Trap::OutOfRange { value: i }));
                     }
                 }

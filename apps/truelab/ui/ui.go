@@ -137,6 +137,9 @@ func (u *UI) start(src string) int {
 	u.lab = l
 	u.gen++
 	var names []string
+	if l.Screen {
+		names = append(names, "весь экран")
+	}
 	for _, w := range l.Wants {
 		names = append(names, w.Name)
 	}

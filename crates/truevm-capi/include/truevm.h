@@ -34,7 +34,8 @@ typedef enum TvmStatus {
     TVM_OK = 0,
 
     /* Nothing ran. */
-    TVM_E_ARGUMENT = 1,    /* NULL, invalid UTF-8, a malformed signature, or the function takes an array */
+    TVM_E_ARGUMENT = 1,    /* NULL, invalid UTF-8, a malformed signature, or an array
+                              of the wrong length or in place of a number */
     TVM_E_COMPILE = 2,     /* the source has an error; the message starts with line:column */
     TVM_E_BYTECODE = 3,    /* damaged or unsafe bytecode */
     TVM_E_LINK = 4,        /* the script wants something the host did not grant */
@@ -94,7 +95,7 @@ void tvm_host_free(TvmHost *host);
 
 typedef struct TvmLimits {
     uint64_t fuel; /* upper bound on instructions per call */
-    size_t stack;  /* 8-byte slots */
+    size_t stack;  /* 8-byte slots, for variables and arrays */
     size_t depth;  /* nested calls */
 } TvmLimits;
 
@@ -109,6 +110,40 @@ TvmStatus tvm_instance_new(const TvmModule *m, TvmHost *host, const TvmLimits *l
 /* Calls a function by name. `result` may be NULL; nil gives 0. */
 TvmStatus tvm_call(TvmInstance *vm, const char *name, const int64_t *args, size_t nargs,
                    int64_t *result, char **err);
+
+/* What a TvmArg holds: a number, or an array with elements of the given C type.
+ * TVM_BOOL_ARRAY means one byte per element, 0 or 1. */
+typedef enum TvmKind {
+    TVM_NUMBER = 0,
+    TVM_BOOL_ARRAY = 1,
+    TVM_INT8_ARRAY = 2,
+    TVM_UINT8_ARRAY = 3,
+    TVM_INT16_ARRAY = 4,
+    TVM_UINT16_ARRAY = 5,
+    TVM_INT32_ARRAY = 6,
+    TVM_UINT32_ARRAY = 7,
+    TVM_INT64_ARRAY = 8
+} TvmKind;
+
+typedef struct TvmArg {
+    int32_t kind;   /* TvmKind */
+    int64_t number; /* for TVM_NUMBER */
+    void *data;     /* for arrays: the first element */
+    size_t len;     /* for arrays: how many elements */
+} TvmArg;
+
+/* tvm_call for functions that take arrays.
+ *
+ * The script works on a copy that is erased when the call ends. On TVM_OK the
+ * changes are written back to `data`; an array the script did not change is not
+ * written to, so it may be const. On any other status every array is exactly as
+ * it was. Every element is checked on the way in and on the way out, against the
+ * type in the script and the type in `kind`.
+ *
+ * The copies take room on the instance's stack, see TvmLimits. Do not touch the
+ * arrays while the call runs. */
+TvmStatus tvm_call_with(TvmInstance *vm, const char *name, const TvmArg *args, size_t nargs,
+                        int64_t *result, char **err);
 
 /* Fuel spent by the last call. */
 uint64_t tvm_fuel_used(const TvmInstance *vm);

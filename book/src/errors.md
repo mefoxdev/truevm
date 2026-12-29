@@ -51,7 +51,7 @@
 | `host error` | `HostError` | `TVM_TRAP_HOST` |
 | `no function named ` | `NoFunction` | `TVM_E_NO_FUNCTION` |
 | ` arguments, got ` | `WrongCount` | `TVM_E_ARG_COUNT` |
-| ` takes an array, so only the script itself can call it` | `BadArgument` | `TVM_E_ARGUMENT` |
+| ` must be `, `, but it is ` | `BadArgument` | `TVM_E_ARGUMENT` |
 
 `division by zero` в программе из нашего компилятора случиться не может: делитель уже доказан.
 Она бывает только в байткоде, который сделал кто-то другой.

@@ -41,7 +41,95 @@ static void *spin(void *vm) {
     return (void *)(intptr_t)tvm_call(vm, "spin", NULL, 0, NULL, NULL);
 }
 
+/* Sums any array and negates a small one. `late` changes the array first and
+ * then never ends. */
+static const char *ARRAYS =
+    "(fn:sum int64[]:xs (let (int64:s 0) (for i 0 (len xs) (set s (wrap:int64 (+ s (at xs i))))) s))"
+    "(fn:fill int64[]:xs int64:v (for i 0 (len xs) (set (at xs i) v)))"
+    "(fn:late int8[4]:xs (set (at xs 0) 9) (while true 1))"
+    "(fn:bits bool[]:xs (if (> (len xs) 0) (at xs 0) false))"
+    "(fn:both uint8[2]:a uint8[2]:b (set (at a 0) 1) (set (at b 0) 2))";
+
+static TvmArg array(TvmKind kind, const void *data, size_t len) {
+    return (TvmArg){.kind = kind, .data = (void *)(uintptr_t)data, .len = len};
+}
+
+static TvmArg number(int64_t n) { return (TvmArg){.kind = TVM_NUMBER, .number = n}; }
+
+#define FILL(kind, type, value)                                                                   \
+    do {                                                                                          \
+        type xs[70];                                                                              \
+        memset(xs, 0, sizeof xs);                                                                 \
+        TvmArg args[] = {array(kind, xs + 1, 68), number(value)};                                 \
+        assert(tvm_call_with(vm, "fill", args, 2, NULL, NULL) == TVM_OK);                         \
+        for (int i = 1; i < 69; i++) assert(xs[i] == (type)(value));                              \
+        assert(xs[0] == 0 && xs[69] == 0);                                                        \
+    } while (0)
+
+static void test_arrays(void) {
+    char *err;
+    int64_t out;
+    TvmInstance *vm;
+    TvmLimits limits = tvm_default_limits();
+    limits.fuel = 10000;
+    TvmModule *m = compile(ARRAYS);
+    assert(tvm_instance_new(m, NULL, &limits, &vm, NULL) == TVM_OK);
+    tvm_module_free(m);
+
+    /* An array that is only read may lie in read-only memory. */
+    static const int16_t fixed[3] = {-5, 7, 300};
+    TvmArg a = array(TVM_INT16_ARRAY, fixed, 3);
+    assert(tvm_call_with(vm, "sum", &a, 1, &out, &err) == TVM_OK && out == 302 && !err);
+    a = array(TVM_INT16_ARRAY, NULL, 0);
+    assert(tvm_call_with(vm, "sum", &a, 1, &out, &err) == TVM_OK && out == 0);
+
+    FILL(TVM_BOOL_ARRAY, uint8_t, 1);
+    FILL(TVM_INT8_ARRAY, int8_t, -128);
+    FILL(TVM_UINT8_ARRAY, uint8_t, 255);
+    FILL(TVM_INT16_ARRAY, int16_t, -32768);
+    FILL(TVM_UINT16_ARRAY, uint16_t, 65535);
+    FILL(TVM_INT32_ARRAY, int32_t, INT32_MIN);
+    FILL(TVM_UINT32_ARRAY, uint32_t, UINT32_MAX);
+    FILL(TVM_INT64_ARRAY, int64_t, INT64_MIN);
+
+    /* Neither alignment nor a repeated array may upset the library. */
+    char raw[13] = {0};
+    TvmArg odd[] = {array(TVM_INT32_ARRAY, raw + 1, 3), number(-2)};
+    assert(tvm_call_with(vm, "fill", odd, 2, NULL, NULL) == TVM_OK);
+    int32_t last;
+    memcpy(&last, raw + 9, 4);
+    assert(last == -2 && raw[0] == 0);
+    uint8_t pair[2] = {0, 0};
+    TvmArg twice[] = {array(TVM_UINT8_ARRAY, pair, 2), array(TVM_UINT8_ARRAY, pair, 2)};
+    assert(tvm_call_with(vm, "both", twice, 2, NULL, NULL) == TVM_OK && pair[0] == 2);
+
+    /* After any failure the array is as it was. */
+    int8_t xs[4] = {1, 2, 3, 4};
+    a = array(TVM_INT8_ARRAY, xs, 4);
+    expect(tvm_call_with(vm, "late", &a, 1, NULL, &err), TVM_TRAP_FUEL, err, "fuel");
+    TvmArg wide[] = {a, number(128)};
+    expect(tvm_call_with(vm, "fill", wide, 2, NULL, &err), TVM_TRAP_RANGE, err, "128");
+    assert(xs[0] == 1 && xs[3] == 4);
+    const uint8_t two = 2;
+    a = array(TVM_BOOL_ARRAY, &two, 1);
+    expect(tvm_call_with(vm, "bits", &a, 1, NULL, &err), TVM_TRAP_RANGE, err, "2");
+
+    /* Misuse. */
+    a = array(TVM_INT8_ARRAY, xs, 3);
+    expect(tvm_call_with(vm, "late", &a, 1, NULL, &err), TVM_E_ARGUMENT, err, "must be int8[4], but it is an array of 3");
+    a = number(0);
+    expect(tvm_call_with(vm, "late", &a, 1, NULL, &err), TVM_E_ARGUMENT, err, "it is a number");
+    expect(tvm_call(vm, "late", &a.number, 1, NULL, &err), TVM_E_ARGUMENT, err, "it is a number");
+    a = array(TVM_INT8_ARRAY, NULL, 4);
+    expect(tvm_call_with(vm, "late", &a, 1, NULL, &err), TVM_E_ARGUMENT, err, "NULL");
+    a = array((TvmKind)9, xs, 4);
+    expect(tvm_call_with(vm, "late", &a, 1, NULL, &err), TVM_E_ARGUMENT, err, "unknown kind");
+    expect(tvm_call_with(vm, "late", NULL, 1, NULL, &err), TVM_E_ARGUMENT, err, "NULL");
+    tvm_instance_free(vm);
+}
+
 int main(void) {
+    test_arrays();
     char *err;
     int64_t out = -1;
     assert(tvm_abi_version() == TVM_ABI_VERSION);
@@ -94,16 +182,6 @@ int main(void) {
 
     /* Compile errors, including text that is not a C string. */
     TvmModule *none = NULL;
-    TvmModule *arrays = compile("(fn:first int8[2]:xs (at xs 0))");
-    sig = tvm_module_export(arrays, 0);
-    assert(strcmp(sig, "int8:first int8[2]") == 0);
-    tvm_string_free(sig);
-    TvmInstance *with_array;
-    assert(tvm_instance_new(arrays, NULL, NULL, &with_array, NULL) == TVM_OK);
-    a = 0;
-    expect(tvm_call(with_array, "first", &a, 1, &out, &err), TVM_E_ARGUMENT, err, "takes an array");
-    tvm_instance_free(with_array);
-    tvm_module_free(arrays);
     expect(tvm_compile("(+ 1 x)", 7, &none, &err), TVM_E_COMPILE, err, "1:6: unknown name x");
     expect(tvm_compile("\0", 1, &none, &err), TVM_E_COMPILE, err, "unknown name");
     expect(tvm_compile("\xff", 1, &none, &err), TVM_E_ARGUMENT, err, "UTF-8");

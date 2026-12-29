@@ -10,6 +10,7 @@ import (
 	"image"
 	"image/color"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +20,9 @@ import (
 const (
 	Width  = 48
 	Height = 32
+
+	// How a script asks for the whole screen, row by row.
+	screen = "uint24[1536]"
 
 	// Fuel for one frame. A runaway script costs about ten milliseconds.
 	frameFuel = 5_000_000
@@ -51,6 +55,8 @@ type Stats struct {
 type Lab struct {
 	vm    *truevm.Instance
 	Wants []truevm.Signature // what the script asked for and got
+	// Screen is set if the script also gets the whole screen as an array.
+	Screen bool
 
 	seen, next [Width * Height]uint32 // last frame and the one being drawn
 	memory     [64]int64
@@ -58,6 +64,7 @@ type Lab struct {
 	prints     int
 	print      func(int64)
 	random     *rand.Rand
+	lent       bool // tick takes the screen as an array
 
 	mouse sync.Mutex
 	x, y  int64
@@ -132,17 +139,24 @@ func Open(src string, seed uint64, print func(int64)) (*Lab, error) {
 	for _, f := range module.Exports() {
 		exports[f.Name] = f
 	}
-	if f, ok := exports["tick"]; !ok || len(f.Params) != 1 || f.Params[0] != "uint32" {
-		return nil, errors.New("нужна функция (fn:tick uint32:t ..), её вызывает каждый кадр")
+	tick := strings.Join(exports["tick"].Params, " ")
+	if tick != "uint32" && tick != "uint32 "+screen {
+		return nil, errors.New("нужна функция (fn:tick uint32:t ..) или (fn:tick uint32:t " + screen + ":s ..), её вызывает каждый кадр")
 	}
 
-	l := &Lab{Wants: module.Imports(), print: print, random: rand.New(rand.NewPCG(seed, 0))}
+	l := &Lab{Wants: module.Imports(), print: print, random: rand.New(rand.NewPCG(seed, 0)), lent: tick != "uint32"}
 	l.vm, err = module.New(l.host(), truevm.Limits{Fuel: frameFuel})
 	if err != nil {
 		return nil, err
 	}
-	if f, ok := exports["init"]; ok && len(f.Params) == 0 {
-		if _, err := l.vm.Call("init"); err != nil {
+	l.Screen = l.lent
+	if f, ok := exports["init"]; ok {
+		var args []truevm.Arg
+		if len(f.Params) == 1 && f.Params[0] == screen {
+			l.Screen = true
+			args = append(args, truevm.Array(l.next[:]))
+		}
+		if _, err := l.vm.CallWith("init", args...); err != nil {
 			l.Close()
 			return nil, fmt.Errorf("init: %w", err)
 		}
@@ -156,8 +170,12 @@ func Open(src string, seed uint64, print func(int64)) (*Lab, error) {
 func (l *Lab) Tick() (Stats, error) {
 	l.stats.HostCalls, l.prints = 0, 0
 	l.next = l.seen // cells that are not drawn stay as they were
+	args := []truevm.Arg{truevm.Int(int64(l.stats.Frame))}
+	if l.lent {
+		args = append(args, truevm.Array(l.next[:]))
+	}
 	start := time.Now()
-	_, err := l.vm.Call("tick", int64(l.stats.Frame))
+	_, err := l.vm.CallWith("tick", args...)
 	l.stats.Time = time.Since(start)
 	l.stats.Fuel = l.vm.FuelUsed()
 	if err != nil {

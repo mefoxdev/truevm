@@ -3,6 +3,8 @@ package truevm
 import (
 	"errors"
 	"io"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -78,7 +80,7 @@ func TestErrors(t *testing.T) {
 	_, err = vm.Call("f")
 	wantKind(t, err, WrongCount, "expected 1")
 	_, err = vm.Call("first", 0)
-	wantKind(t, err, BadArgument, "takes an array")
+	wantKind(t, err, BadArgument, "argument 1 must be int8[2], but it is a number")
 	_, err = vm.Call("spin")
 	wantKind(t, err, OutOfFuel, "fuel")
 	if vm.FuelUsed() != 1000 {
@@ -182,5 +184,49 @@ func BenchmarkHostCall(b *testing.B) {
 		Host{"int8:g int8": func(a []int64) (int64, error) { return a[0], nil }}, Limits{Fuel: 1 << 60})
 	if _, err := vm.Call("f", int64(b.N)); err != nil {
 		b.Fatal(err)
+	}
+}
+
+type cell uint8
+
+func TestArrays(t *testing.T) {
+	vm := instance(t, `(extern nil:peek)
+		(fn:scale int64[]:xs int8:by (for i 0 (len xs) (set (at xs i) (wrap:int64 (* (at xs i) by)))))
+		(fn:flip bool[3]:xs (for i 0 3 (set (at xs i) (not (at xs i)))) (len xs))
+		(fn:late uint8[]:xs (for i 0 (len xs) (set (at xs i) 1)) (peek) (while true 1))
+		(fn:sum int32[]:xs (let (int32:s 0) (for i 0 (len xs) (set s (wrap:int32 (+ s (at xs i))))) s))`,
+		Host{"nil:peek": func([]int64) (int64, error) { runtime.GC(); return 0, nil }}, Limits{Fuel: 10_000})
+
+	scale(t, vm, []int8{1, -2, 3}, []int8{-3, 6, -9})
+	scale(t, vm, []uint16{}, []uint16{})
+	scale(t, vm, []int{1 << 40}, []int{-3 << 40})
+	scale(t, vm, []int32{7}, []int32{-21})
+	scale(t, vm, []int64{-7}, []int64{21})
+	flags := []bool{true, false, true}
+	if n, err := vm.CallWith("flip", Array(flags)); n != 3 || err != nil || !slices.Equal(flags, []bool{false, true, false}) {
+		t.Fatal(n, err, flags)
+	}
+
+	// Whatever goes wrong, the slice stays as it was.
+	cells := []cell{1, 200, 3}
+	_, err := vm.CallWith("scale", Array(cells), Int(2))
+	wantKind(t, err, OutOfRange, "400")
+	_, err = vm.CallWith("late", Array(cells))
+	wantKind(t, err, OutOfFuel, "fuel")
+	_, err = vm.CallWith("flip", Array(cells))
+	wantKind(t, err, OutOfRange, "200")
+	_, err = vm.CallWith("flip", Array(cells[:2]))
+	wantKind(t, err, BadArgument, "argument 1 must be bool[3], but it is an array of 2")
+	_, err = vm.CallWith("scale", Array(cells), Array(cells))
+	wantKind(t, err, BadArgument, "argument 2 must be int8, but it is an array of 3")
+	if !slices.Equal(cells, []cell{1, 200, 3}) {
+		t.Fatal(cells)
+	}
+}
+
+func scale[T Element](t *testing.T, vm *Instance, xs, want []T) {
+	t.Helper()
+	if _, err := vm.CallWith("scale", Array(xs), Int(-3)); err != nil || !slices.Equal(xs, want) {
+		t.Fatalf("%T: %v %v, want %v", xs, err, xs, want)
 	}
 }

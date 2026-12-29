@@ -55,7 +55,11 @@ func TestExamplesRun(t *testing.T) {
 				t.Fatalf("%s: %s", e.title, u.log.Text)
 			}
 		}
-		if !strings.Contains(u.status.Text, "Кадр 61") || !strings.Contains(u.wants.Text, "put") {
+		draws := map[string]string{"life": "весь экран"}[e.file]
+		if draws == "" {
+			draws = "put"
+		}
+		if !strings.Contains(u.status.Text, "Кадр 61") || !strings.Contains(u.wants.Text, draws) {
 			t.Fatal(u.status.Text, u.wants.Text)
 		}
 		shoot(t, w, e.file)

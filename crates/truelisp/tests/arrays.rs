@@ -252,7 +252,7 @@ fn arrays_obey_the_limits() {
     assert_eq!(v.call("deep", &[1]), Err(Trap::StackOverflow));
     assert_eq!(v.call("huge", &[]), Err(Trap::StackOverflow));
     // The host has no way to name an array, and a number must not pass for one.
-    assert_eq!(v.call("first", &[0]), Err(Trap::NeedsArray("first".into())));
+    assert_eq!(v.call("first", &[0]), Err(Trap::WrongArg { position: 1, expected: "uint8[1]".parse().unwrap(), got: None }));
     assert_eq!(v.call("small", &[]), Ok(1));
 }
 

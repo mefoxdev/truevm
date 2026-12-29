@@ -19,7 +19,10 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"reflect"
+	"runtime"
 	"runtime/cgo"
+	"strconv"
 	"strings"
 	"unsafe"
 )
@@ -163,7 +166,7 @@ type Host map[string]HostFunc
 // Limits bounds one Call. Zero fields mean the default.
 type Limits struct {
 	Fuel  uint64 // upper bound on instructions, 100 million by default
-	Stack int    // 8-byte slots, 16384 by default
+	Stack int    // 8-byte slots for variables and arrays, 16384 by default
 	Depth int    // nested calls, 1024 by default
 }
 
@@ -234,6 +237,86 @@ func (vm *Instance) Call(name string, args ...int64) (int64, error) {
 	var result C.int64_t
 	var msg *C.char
 	s := C.tvm_call(vm.ptr, text, (*C.int64_t)(unsafe.Pointer(unsafe.SliceData(args))), C.size_t(len(args)), &result, &msg)
+	return int64(result), vm.outcome(s, msg)
+}
+
+// Arg is an argument of CallWith, made by Int or Array.
+type Arg struct {
+	kind   C.int32_t
+	number int64
+	data   unsafe.Pointer
+	len    int
+}
+
+// Int is a number, or a bool given as 0 or 1.
+func Int(v int64) Arg { return Arg{number: v} }
+
+// Element is what a slice given to a script may hold.
+type Element interface {
+	~bool | ~int8 | ~uint8 | ~int16 | ~uint16 | ~int32 | ~uint32 | ~int64 | ~int
+}
+
+// Array lends a slice to the script for one call. The script works on a copy. If
+// the call succeeds, its changes are written back to s; after any error s is
+// exactly as it was. A slice the script does not change is not written to.
+func Array[T Element](s []T) Arg {
+	a := Arg{len: len(s)}
+	if len(s) > 0 {
+		a.data = unsafe.Pointer(unsafe.SliceData(s))
+	}
+	switch reflect.TypeFor[T]().Kind() {
+	case reflect.Bool:
+		a.kind = C.TVM_BOOL_ARRAY
+	case reflect.Int8:
+		a.kind = C.TVM_INT8_ARRAY
+	case reflect.Uint8:
+		a.kind = C.TVM_UINT8_ARRAY
+	case reflect.Int16:
+		a.kind = C.TVM_INT16_ARRAY
+	case reflect.Uint16:
+		a.kind = C.TVM_UINT16_ARRAY
+	case reflect.Int32:
+		a.kind = C.TVM_INT32_ARRAY
+	case reflect.Uint32:
+		a.kind = C.TVM_UINT32_ARRAY
+	case reflect.Int64:
+		a.kind = C.TVM_INT64_ARRAY
+	case reflect.Int:
+		a.kind = C.TVM_INT64_ARRAY
+		if strconv.IntSize == 32 {
+			a.kind = C.TVM_INT32_ARRAY
+		}
+	}
+	return a
+}
+
+// CallWith is Call for functions that take arrays:
+//
+//	vm.CallWith("tick", truevm.Int(frame), truevm.Array(screen))
+func (vm *Instance) CallWith(name string, args ...Arg) (int64, error) {
+	if vm.ptr == nil {
+		return 0, errClosed
+	}
+	text := C.CString(name)
+	defer C.free(unsafe.Pointer(text))
+	var pinned runtime.Pinner
+	defer pinned.Unpin()
+	list := make([]C.TvmArg, len(args))
+	for i, a := range args {
+		if a.data != nil {
+			pinned.Pin(a.data)
+		}
+		list[i] = C.TvmArg{kind: a.kind, number: C.int64_t(a.number), data: a.data, len: C.size_t(a.len)}
+	}
+	var result C.int64_t
+	var msg *C.char
+	s := C.tvm_call_with(vm.ptr, text, unsafe.SliceData(list), C.size_t(len(list)), &result, &msg)
+	return int64(result), vm.outcome(s, msg)
+}
+
+// outcome turns the status of a call into an error, adding what the HostFunc
+// left for it.
+func (vm *Instance) outcome(s C.TvmStatus, msg *C.char) error {
 	err := failure(s, msg)
 	if s == C.TVM_TRAP_HOST {
 		call := vm.call
@@ -246,7 +329,7 @@ func (vm *Instance) Call(name string, args ...int64) (int64, error) {
 			e.Message = "host error: " + call.err.Error()
 		}
 	}
-	return int64(result), err
+	return err
 }
 
 // FuelUsed reports what the last Call spent.

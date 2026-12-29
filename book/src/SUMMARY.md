@@ -21,6 +21,7 @@
 - [Встраивание в C и C++](embedding-c.md)
 - [Встраивание в Rust](embedding-rust.md)
 - [Другие языки и отдельный процесс](embedding-other.md)
+- [Массивы между хостом и скриптом](host-arrays.md)
 - [Безопасность и лимиты](safety.md)
 - [Практика: TrueLab](truelab.md)
 

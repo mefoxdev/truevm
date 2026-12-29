@@ -22,7 +22,7 @@ target/release/tvm '(fn:add int12:a int12:b (+ a b)) (add 2047 2047)'
 | `crates/tvm` | программа `tvm` и тест книги |
 | `bindings/go` | пакет для Go |
 | `apps/truelab` | TrueLab |
-| `examples/embed` | одна задача на C и Python; на Rust и Go она рядом с крейтом и пакетом |
+| `examples/embed` | две задачи на C и Python: вызов функции и массив от хоста; на Rust и Go они рядом с крейтом и пакетом |
 | `book` | TrueLispBook в формате mdBook |
 
 `./check.sh` проверяет всё сразу, `bench/run.sh` сравнивает скорость с Python.

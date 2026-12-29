@@ -121,6 +121,33 @@ func TestBadScriptsAreContained(t *testing.T) {
 	}
 }
 
+func TestTheWholeScreen(t *testing.T) {
+	src := `(fn:init uint24[1536]:s (set (at s 0) 5))
+		(fn:tick uint32:t uint24[1536]:s
+			(set (at s 1535) (at s 0))
+			(set (at s 0) (+ (% t 9) 6))
+			(if (= t 2) (while true 1)))`
+	l, err := Open(src, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if !l.Screen || l.seen[0] != 5 {
+		t.Fatal(l.Screen, l.seen[0])
+	}
+	for _, want := range [][2]uint32{{6, 5}, {7, 6}, {7, 6}} { // the last frame fails and leaves no trace
+		stats, err := l.Tick()
+		if got := [2]uint32{l.seen[0], l.seen[1535]}; got != want || (err != nil) != (stats.Frame == 2 && errors.Is(err, truevm.OutOfFuel)) {
+			t.Fatal(got, want, stats, err)
+		}
+	}
+	for _, src := range []string{"(fn:tick uint32:t uint24[10]:s 1)", "(fn:tick uint24[1536]:s 1)", "(fn:tick 1)"} {
+		if _, err := Open(src, 1, nil); err == nil || !strings.Contains(err.Error(), "uint24[1536]") {
+			t.Fatal(src, err)
+		}
+	}
+}
+
 func BenchmarkFrame(b *testing.B) {
 	for _, name := range []string{"plasma", "life", "ball"} {
 		b.Run(name, func(b *testing.B) {

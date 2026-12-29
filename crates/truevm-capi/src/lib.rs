@@ -7,7 +7,7 @@ use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use truevm::{verify, Host, Instance, Limits, LinkError, Module, Trap};
+use truevm::{verify, Arg, Element, Host, HostArray, Instance, Limits, LinkError, Module, Trap};
 
 type Status = i32;
 const OK: Status = 0;
@@ -228,21 +228,85 @@ pub unsafe extern "C" fn tvm_instance_new(
     unsafe { finish(r, err, |vm| give(wrap(vm), out)) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn tvm_call(
-    vm: *mut TvmInstance, name: *const c_char, args: *const i64, nargs: usize, result: *mut i64,
-    err: *mut *mut c_char,
+/// The caller's array. Read and written through the pointer, without making a
+/// slice: C may pass one array twice or give an unaligned address.
+struct Lent {
+    kind: i32,
+    data: *mut c_void,
+    len: usize,
+}
+
+/// Runs `$do` with `$T` standing for the element type of a kind.
+macro_rules! with_element {
+    ($kind:expr, $T:ident => $do:expr, else $other:expr) => {
+        match $kind {
+            1 => { type $T = bool; $do }
+            2 => { type $T = i8; $do }
+            3 => { type $T = u8; $do }
+            4 => { type $T = i16; $do }
+            5 => { type $T = u16; $do }
+            6 => { type $T = i32; $do }
+            7 => { type $T = u32; $do }
+            8 => { type $T = i64; $do }
+            _ => $other,
+        }
+    };
+}
+
+impl HostArray for Lent {
+    fn length(&self) -> usize {
+        self.len
+    }
+    fn range(&self) -> (i64, i64) {
+        with_element!(self.kind, T => T::RANGE, else (0, 0))
+    }
+    fn read(&self, first: usize, out: &mut [i64]) {
+        for (i, o) in out.iter_mut().enumerate() {
+            // SAFETY: `tvm_call_with` requires `len` readable elements.
+            *o = unsafe {
+                match self.kind {
+                    // A byte that is neither 0 nor 1 must not become a Rust bool.
+                    1 => self.data.cast::<u8>().add(first + i).read() as i64,
+                    kind => with_element!(kind, T => self.data.cast::<T>().add(first + i).read_unaligned().get(), else 0),
+                }
+            };
+        }
+    }
+    fn write(&mut self, first: usize, values: &[i64]) {
+        for (i, &v) in values.iter().enumerate() {
+            // SAFETY: as in `read`, and writable if the script changes the array.
+            unsafe {
+                with_element!(self.kind, T => self.data.cast::<T>().add(first + i).write_unaligned(T::new(v)), else ())
+            }
+        }
+    }
+}
+
+#[repr(C)]
+pub struct TvmArg {
+    kind: i32,
+    number: i64,
+    data: *mut c_void,
+    len: usize,
+}
+
+const NUMBER: i32 = 0;
+const LAST_KIND: i32 = 8;
+
+unsafe fn call(
+    vm: *mut TvmInstance, name: *const c_char, result: *mut i64, err: *mut *mut c_char,
+    run: impl FnOnce(&mut Instance, &str) -> Result<Result<i64, Trap>, Failure>,
 ) -> Status {
     let r = (|| {
         let vm = unsafe { vm.as_ref() }.ok_or_else(|| bad("instance is NULL"))?;
-        let (name, args) = unsafe { (string(name)?, slice(args, nargs)?) };
+        let name = unsafe { string(name) }?;
         if vm.busy.swap(true, Ordering::Acquire) {
             return Err((E_BUSY, "the instance is already running".into()));
         }
         // SAFETY: `busy` was false, so no other reference to the VM exists.
-        let r = unsafe { &mut *vm.vm.get() }.call(name, args);
+        let r = run(unsafe { &mut *vm.vm.get() }, name);
         vm.busy.store(false, Ordering::Release);
-        r.map_err(|t| {
+        r?.map_err(|t| {
             let status = match t {
                 Trap::OutOfFuel => TRAP_FUEL,
                 Trap::StackOverflow => TRAP_STACK,
@@ -252,7 +316,7 @@ pub unsafe extern "C" fn tvm_call(
                 Trap::Host(_) => TRAP_HOST,
                 Trap::NoSuchFunction(_) => E_NO_FUNCTION,
                 Trap::WrongArgCount { .. } => E_ARG_COUNT,
-                Trap::NeedsArray(_) => E_ARGUMENT,
+                Trap::WrongArg { .. } => E_ARGUMENT,
             };
             (status, t.to_string())
         })
@@ -263,6 +327,37 @@ pub unsafe extern "C" fn tvm_call(
         }
     };
     unsafe { finish(r, err, write) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tvm_call(
+    vm: *mut TvmInstance, name: *const c_char, args: *const i64, nargs: usize, result: *mut i64,
+    err: *mut *mut c_char,
+) -> Status {
+    let run = |vm: &mut Instance, name: &str| Ok(vm.call(name, unsafe { slice(args, nargs) }?));
+    unsafe { call(vm, name, result, err, run) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tvm_call_with(
+    vm: *mut TvmInstance, name: *const c_char, args: *const TvmArg, nargs: usize, result: *mut i64,
+    err: *mut *mut c_char,
+) -> Status {
+    let run = |vm: &mut Instance, name: &str| {
+        let mut list = Vec::with_capacity(nargs);
+        for a in unsafe { slice(args, nargs) }? {
+            list.push(match a.kind {
+                NUMBER => Arg::Number(a.number),
+                kind @ 1..=LAST_KIND if a.len == 0 || !a.data.is_null() => {
+                    Arg::Array(Box::new(Lent { kind, data: a.data, len: a.len }))
+                }
+                1..=LAST_KIND => return Err(bad("an array has a length but its data is NULL")),
+                _ => return Err(bad("unknown kind of argument")),
+            });
+        }
+        Ok(vm.call_with(name, list))
+    };
+    unsafe { call(vm, name, result, err, run) }
 }
 
 #[no_mangle]

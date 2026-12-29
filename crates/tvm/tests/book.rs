@@ -9,13 +9,15 @@
 //!   ; stock возвращает 500              what a host function answers
 //!   ; хост: (f 1 2) => 3                a call from the host, or
 //!   ; хост: (f 1 2) => остановка: text
+//!   ; хост: (f [1 2 3] 4) => [5 6 7]  what an array holds after the call; it
+//!                                     never changes if the script was stopped
 //!
 //! Code in other languages must follow `<!-- file: path -->` and be a verbatim
 //! part of that file. `console` blocks are executed.
 
 use std::{cell::RefCell, collections::HashMap, fs, path::Path, process::Command, rc::Rc};
 use truelisp::Ty;
-use truevm::{Host, Instance, Limits, Module, Sig, Type};
+use truevm::{Arg, Host, Instance, Limits, Module, Sig, Type};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
@@ -118,9 +120,32 @@ fn check_lisp(b: &Block) {
     }
     for call in note("хост: ") {
         let (call, want) = call.split_once(" => ").unwrap();
-        let words: Vec<&str> = call.trim_matches(['(', ')']).split(' ').collect();
-        let args: Vec<i64> = words[1..].iter().map(|w| w.parse().unwrap()).collect();
-        match (vm.call(words[0], &args), want.strip_prefix("остановка: ")) {
+        let numbers = |s: &str| -> Vec<i64> { s.split_whitespace().map(|w| w.parse().unwrap()).collect() };
+        let (name, mut rest) = call.trim_matches(['(', ')']).split_once(' ').unwrap();
+        // Arrays and runs of plain numbers, in order.
+        let mut parts: Vec<(bool, Vec<i64>)> = Vec::new();
+        while let Some((before, tail)) = rest.split_once('[') {
+            let (inside, after) = tail.split_once(']').unwrap();
+            parts.extend([(false, numbers(before)), (true, numbers(inside))]);
+            rest = after;
+        }
+        parts.push((false, numbers(rest)));
+        let before = parts.clone();
+        let args: Vec<Arg> = parts
+            .iter_mut()
+            .flat_map(|(array, xs)| match array {
+                true => vec![Arg::from(xs)],
+                false => xs.iter().map(|&x| Arg::from(x)).collect(),
+            })
+            .collect();
+        let got = vm.call_with(name, args);
+        assert!(got.is_ok() || parts == before, "{at}: {call} was stopped, but changed an array");
+        match (got, want.strip_prefix("остановка: ")) {
+            (Ok(_), None) if want.starts_with('[') => {
+                let arrays = parts.iter().filter(|(array, _)| *array);
+                let shown: Vec<_> = arrays.map(|(_, xs)| format!("{xs:?}").replace(',', "")).collect();
+                assert_eq!(shown.join(" "), want, "{at}")
+            }
             (Ok(v), None) => assert_eq!(v.to_string(), want, "{at}"),
             (Err(t), Some(want)) => assert!(t.to_string().contains(want), "{at}: {t}"),
             (got, _) => panic!("{at}: {call} gave {got:?}, not {want}"),
