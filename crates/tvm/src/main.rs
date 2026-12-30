@@ -5,6 +5,7 @@ mod book;
 mod check;
 mod json;
 mod lsp;
+mod mcp;
 mod source;
 
 use std::process::ExitCode;
@@ -18,6 +19,7 @@ tvm check FILE                   check a file and show inferred types
 tvm build FILE -o OUT.tvm        compile to bytecode
 tvm dis FILE                     show bytecode
 tvm lsp                          language server for editors, on stdin and stdout
+tvm mcp                          TrueMCPkit: tools for AI agents, on stdin and stdout
 
 options: --fuel N                instruction limit (default 100000000)
 
@@ -30,8 +32,10 @@ Programs may use two host functions:
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Some editors add --stdio to say what is the only way here anyway.
-    if args.iter().map(String::as_str).filter(|a| *a != "--stdio").eq(["lsp"]) {
-        return lsp::serve();
+    match args.iter().map(String::as_str).find(|a| *a != "--stdio") {
+        Some("lsp") => return lsp::serve(),
+        Some("mcp") => return mcp::serve(),
+        _ => {}
     }
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,

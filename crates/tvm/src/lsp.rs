@@ -4,7 +4,7 @@
 //! last said. Every change starts a compilation on a thread of its own and stops
 //! the one before it, so a hard proof never holds up an answer.
 
-use crate::book;
+use crate::book::{self, plain};
 use crate::check::{check, fixes, Checked};
 use crate::json::Json;
 use crate::map;
@@ -35,7 +35,7 @@ struct Shared {
 /// How long an answer may wait for a check that is about to finish.
 const PATIENCE: Duration = Duration::from_millis(50);
 /// The compiler recurses over the source, a hundred brackets deep at most.
-const STACK: usize = 16 << 20;
+pub const STACK: usize = 16 << 20;
 const MAX_MESSAGE: usize = 64 << 20;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -278,26 +278,6 @@ fn diagnostic(s: &Source, e: &Error, units: Units) -> Json {
         message += &todo.map_or(String::new(), |t| format!(": {}", plain(t)));
     }
     map! { "range": range(s, start, end, units), "severity": 1, "source": "truelisp", "message": message }
-}
-
-/// Text from the book without its links, which lead nowhere outside of it.
-pub fn plain(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some((before, after)) = rest.split_once('[') {
-        out += before;
-        rest = match after.split_once("](").and_then(|(label, r)| Some((label, r.split_once(')')?.1))) {
-            Some((label, r)) if !label.contains('[') => {
-                out += label;
-                r
-            }
-            _ => {
-                out.push('[');
-                after
-            }
-        };
-    }
-    out + rest
 }
 
 fn code(text: &str) -> String {

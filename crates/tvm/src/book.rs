@@ -16,7 +16,6 @@ fn chapter(name: &str) -> &'static str {
     CHAPTERS.iter().find(|(n, _)| *n == name).map_or("", |(_, t)| t)
 }
 
-#[allow(dead_code)]
 /// A heading with everything up to the next heading of any level.
 pub struct Section {
     pub chapter: &'static str,
@@ -24,7 +23,6 @@ pub struct Section {
     pub text: &'static str,
 }
 
-#[allow(dead_code)]
 pub fn sections() -> impl Iterator<Item = Section> {
     CHAPTERS.iter().flat_map(|(chapter, text)| {
         let mut starts = Vec::new();
@@ -43,6 +41,49 @@ pub fn sections() -> impl Iterator<Item = Section> {
             Section { chapter, title: title.trim_start_matches('#').trim(), text: text.trim() }
         })
     })
+}
+
+/// Text from the book without its links, which lead nowhere outside of it.
+pub fn plain(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('[') {
+        out += before;
+        rest = match after.split_once("](").and_then(|(label, r)| Some((label, r.split_once(')')?.1))) {
+            Some((label, r)) if !label.contains('[') => {
+                out += label;
+                r
+            }
+            _ => {
+                out.push('[');
+                after
+            }
+        };
+    }
+    out + rest
+}
+
+/// The sections that say most about the words of a query, the best first.
+pub fn search(query: &str) -> Vec<Section> {
+    let query = query.to_lowercase();
+    // Russian words change their endings, so long ones are cut.
+    let words: Vec<String> = query
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '?' | '"' | '`'))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.chars().take(if w.is_ascii() { 99 } else { 5 }).collect())
+        .collect();
+    let mut hits: Vec<(usize, Section)> = sections()
+        .filter_map(|s| {
+            let (title, text) = (s.title.to_lowercase(), s.text.to_lowercase());
+            let score = |w: &String| 10 * title.contains(w.as_str()) as usize + text.matches(w.as_str()).count().min(5);
+            // A section with all the words beats one that repeats a single one.
+            let found = words.iter().filter(|w| score(w) > 0).count();
+            let exact = 1000 * (title == query) as usize;
+            (found > 0).then(|| (exact + found * 100 + words.iter().map(score).sum::<usize>(), s))
+        })
+        .collect();
+    hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+    hits.into_iter().map(|(_, s)| s).collect()
 }
 
 /// Cells of the table rows in a chapter.
@@ -120,5 +161,18 @@ mod tests {
             assert!(what.contains(word), "{message}: {what}");
         }
         assert!(explain("nonsense").is_none());
+        assert_eq!(plain("a [b](c.md) [d] x[1] [e](f)."), "a b [d] x[1] e.");
+    }
+
+    #[test]
+    fn search_finds_sections() {
+        for (query, chapter, title) in [
+            ("Сравнить и найти", "text", "Сравнить и найти"), ("инварианты циклов", "contracts", "Циклы"),
+            ("выбрать лимиты", "safety", "Как выбрать лимиты"),
+        ] {
+            let best = search(query);
+            assert!(best.iter().take(3).any(|s| (s.chapter, s.title) == (chapter, title)), "{query}: {}", best[0].title);
+        }
+        assert!(search("qwertyuiop").is_empty() && search(" ").is_empty());
     }
 }
