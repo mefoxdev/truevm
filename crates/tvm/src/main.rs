@@ -1,6 +1,12 @@
 //! tvm: the TrueLiSP developer kit.
 #![forbid(unsafe_code)]
 
+mod book;
+mod check;
+mod json;
+mod lsp;
+mod source;
+
 use std::process::ExitCode;
 use truelisp::{Ty, MAIN};
 use truevm::{Arg, Elem, Host, Instance, Limits, Module, Sig, Type, Value, View};
@@ -11,6 +17,7 @@ tvm run FILE [FUNCTION ARGS..]   run a .tl or .tvm file (default: main)
 tvm check FILE                   check a file and show inferred types
 tvm build FILE -o OUT.tvm        compile to bytecode
 tvm dis FILE                     show bytecode
+tvm lsp                          language server for editors, on stdin and stdout
 
 options: --fuel N                instruction limit (default 100000000)
 
@@ -21,7 +28,12 @@ Programs may use two host functions:
   (extern nil:show str:text)     prints text";
 
 fn main() -> ExitCode {
-    match run(std::env::args().skip(1).collect()) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Some editors add --stdio to say what is the only way here anyway.
+    if args.iter().map(String::as_str).filter(|a| *a != "--stdio").eq(["lsp"]) {
+        return lsp::serve();
+    }
+    match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");

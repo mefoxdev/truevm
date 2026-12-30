@@ -47,17 +47,17 @@
 
 ## Во время работы
 
-| Сообщение | Go | C |
-|---|---|---|
-| `out of fuel` | `OutOfFuel` | `TVM_TRAP_FUEL` |
-| `stack limit reached` | `StackOverflow` | `TVM_TRAP_STACK` |
-| `division by zero` | `DivideByZero` | `TVM_TRAP_DIVISION` |
-| ` is out of range` | `OutOfRange` | `TVM_TRAP_RANGE` |
-| `arguments break the requires of ` | `RequiresBroken` | `TVM_TRAP_REQUIRES` |
-| `host error` | `HostError` | `TVM_TRAP_HOST` |
-| `no function named ` | `NoFunction` | `TVM_E_NO_FUNCTION` |
-| ` arguments, got ` | `WrongCount` | `TVM_E_ARG_COUNT` |
-| ` must be `, `, but it is ` | `BadArgument` | `TVM_E_ARGUMENT` |
+| Сообщение | Что случилось | Go | C |
+|---|---|---|---|
+| `out of fuel` | кончилось топливо: цикл или рекурсия не закончились вовремя | `OutOfFuel` | `TVM_TRAP_FUEL` |
+| `stack limit reached` | слишком глубокая рекурсия или слишком много массивов и строк | `StackOverflow` | `TVM_TRAP_STACK` |
+| `division by zero` | деление на ноль | `DivideByZero` | `TVM_TRAP_DIVISION` |
+| ` is out of range` | не прошёл `check`, или число на границе с хостом не поместилось в тип | `OutOfRange` | `TVM_TRAP_RANGE` |
+| `arguments break the requires of ` | хост вызвал функцию, нарушив её `requires` | `RequiresBroken` | `TVM_TRAP_REQUIRES` |
+| `host error` | функция хоста вернула ошибку | `HostError` | `TVM_TRAP_HOST` |
+| `no function named ` | такой функции в скрипте нет | `NoFunction` | `TVM_E_NO_FUNCTION` |
+| ` arguments, got ` | хост передал не то число аргументов | `WrongCount` | `TVM_E_ARG_COUNT` |
+| ` must be `, `, but it is ` | вместо массива число, наоборот, или массив другой длины | `BadArgument` | `TVM_E_ARGUMENT` |
 
 `division by zero` в программе из нашего компилятора случиться не может: делитель уже доказан.
 Она бывает только в байткоде, который сделал кто-то другой.

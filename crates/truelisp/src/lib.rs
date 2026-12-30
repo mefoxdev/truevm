@@ -3,15 +3,15 @@
 
 mod compile;
 mod prove;
-mod reader;
+pub mod reader;
 mod types;
 
 use std::fmt;
 
-pub use compile::{compile, MAIN};
+pub use compile::{compile, compile_watched, Watch, MAIN};
 pub use types::Ty;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pos {
     pub line: u32,
     pub col: u32,

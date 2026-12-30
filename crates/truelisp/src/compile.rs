@@ -74,7 +74,8 @@ struct Var {
     term: Lin,
 }
 
-struct Gen<'a> {
+struct Gen<'a, W> {
+    watch: &'a mut W,
     fns: &'a [Def<'a>],
     hosts: &'a [Def<'a>],
     writes: &'a Writes,
@@ -100,21 +101,60 @@ struct Gen<'a> {
 /// Constant arrays that the module already has: layout and contents to reference.
 type Literals = HashMap<(i64, Vec<i64>), i64>;
 
+/// What an editor wants to know about a compilation. For everyone else there is
+/// `()`, which costs nothing.
+pub trait Watch {
+    /// Whether to go on after a mistake and look for more. The result is an error
+    /// all the same.
+    const CURIOUS: bool = false;
+    /// Asked before every proof. Once true, the compilation ends with some error.
+    fn stopped(&self) -> bool {
+        false
+    }
+    fn mistake(&mut self, _: &Error) {}
+    /// The expression or name at `pos`: its declared type, if it is a variable that
+    /// has one, and what is known about its value there. The last call counts.
+    fn value(&mut self, _pos: Pos, _declared: Option<Ty>, _known: Ty) {}
+    /// The type of a function's result. The last call counts.
+    fn result(&mut self, _function: &str, _: Ty) {}
+}
+
+impl Watch for () {}
+
 pub fn compile(src: &str) -> Result<Module, Error> {
+    compile_watched(src, &mut ())
+}
+
+pub fn compile_watched<W: Watch>(src: &str, watch: &mut W) -> Result<Module, Error> {
+    // The first mistake, if there was one and we went on.
+    let mut failed = None;
+    macro_rules! go_on {
+        ($result:expr) => {
+            match $result {
+                Ok(v) => v,
+                Err(e) if W::CURIOUS => {
+                    watch.mistake(&e);
+                    failed.get_or_insert(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+    }
     let forms = read(src)?;
     let (mut fns, mut hosts): (Vec<Def>, Vec<Def>) = (Vec::new(), Vec::new());
     let mut main: Vec<Expr> = Vec::new();
     for f in &forms {
         let d = match f.form() {
-            Some((h, rest)) if h == "fn" || h.starts_with("fn:") => define(f.pos, h, rest)?,
-            Some(("extern", rest)) => declare(f.pos, rest)?,
+            Some((h, rest)) if h == "fn" || h.starts_with("fn:") => go_on!(define(f.pos, h, rest)),
+            Some(("extern", rest)) => go_on!(declare(f.pos, rest)),
             _ => {
                 main.push(f.clone());
                 continue;
             }
         };
         if fns.iter().chain(&hosts).any(|o| o.name == d.name) {
-            return err(f.pos, format!("{} is already defined", d.name));
+            go_on!(err(f.pos, format!("{} is already defined", d.name)))
         }
         if d.body.is_empty() { &mut hosts } else { &mut fns }.push(d);
     }
@@ -158,6 +198,9 @@ pub fn compile(src: &str) -> Result<Module, Error> {
     let budget = Budget::new(WORK);
     let mut extra = 4;
     let mut round = 0;
+    // Functions with mistakes. Their callers see a call that never returns, which
+    // causes no mistakes of its own.
+    let mut broken = vec![false; fns.len()];
     loop {
         round += 1;
         let mut module = Module {
@@ -169,14 +212,23 @@ pub fn compile(src: &str) -> Result<Module, Error> {
         let mut grew = None;
         let mut tighter = Vec::new();
         for &i in &order {
+            if broken[i] {
+                continue;
+            }
             let f = &fns[i];
+            if watch.stopped() {
+                return err(f.pos, "stopped");
+            }
             let mut g = Gen {
-                fns: &fns, hosts: &hosts, writes: &writes, module: &mut module,
+                watch: &mut *watch, fns: &fns, hosts: &hosts, writes: &writes, module: &mut module,
                 literals: &mut literals, budget: &budget, grows: false, ghostly: false,
                 code: vec![], vars: vec![], next: 0, nregs: 1,
                 facts: vec![], syms: 0, products: BTreeMap::new(),
             };
-            let ret = g.function(f).map_err(|mut e| {
+            let ret = g.function(f);
+            let (nregs, code) = (g.nregs, g.code);
+            broken[i] = ret.is_err();
+            let ret = go_on!(ret.map_err(|mut e| {
                 if budget.empty() {
                     e.msg += "\n  note: the program is too hard to verify: the prover's budget \
                               ran out. Shorter functions and contracts between them help";
@@ -185,8 +237,8 @@ pub fn compile(src: &str) -> Result<Module, Error> {
                               bound it with (check:TYPE ..), (clamp:TYPE ..) or (wrap:intN ..)";
                 }
                 e
-            })?;
-            let (nregs, code) = (g.nregs, g.code);
+            }));
+            watch.result(&f.name, ret);
             done[i] = Some(Func { sig: sig(f, ret), nregs, guard: guard_of[i], code });
             let old = f.ret.get();
             if !ret.within(old) {
@@ -208,6 +260,9 @@ pub fn compile(src: &str) -> Result<Module, Error> {
         }
         // Nothing grew, so every body was compiled against assumptions that
         // hold and this module is sound. Try to tighten it.
+        if let Some(e) = failed {
+            return Err(e);
+        }
         if extra == 0 || tighter.is_empty() {
             module.funcs = done.into_iter().flatten().collect();
             return Ok(module);
@@ -472,7 +527,7 @@ enum Sides {
     Arrays(u16),
 }
 
-impl<'a> Gen<'a> {
+impl<'a, W: Watch> Gen<'a, W> {
     fn function(&mut self, f: &Def) -> Result<Ty, Error> {
         for (name, ty) in &f.params {
             let reg = self.alloc(f.pos)?;
@@ -564,7 +619,7 @@ impl<'a> Gen<'a> {
     }
 
     fn proves(&self, goal: &Fact, effort: u32) -> bool {
-        prove(&self.facts, goal, effort, self.budget)
+        !self.watch.stopped() && prove(&self.facts, goal, effort, self.budget)
     }
 
     /// Evaluates a contract condition without generating code.
@@ -741,6 +796,15 @@ impl<'a> Gen<'a> {
     /// Compiles `e`. The value ends up in `dst` when given, otherwise in a
     /// fresh temporary or the variable itself.
     fn expr(&mut self, e: &Expr, dst: Option<u16>) -> Result<Val, Error> {
+        let v = self.expression(e, dst)?;
+        if W::CURIOUS {
+            let declared = e.sym().and_then(|s| self.vars[self.var(s)?].decl);
+            self.watch.value(e.pos, declared, v.ty);
+        }
+        Ok(v)
+    }
+
+    fn expression(&mut self, e: &Expr, dst: Option<u16>) -> Result<Val, Error> {
         let pos = e.pos;
         let (head, args) = match &e.node {
             Node::Int(n) => {
@@ -1272,6 +1336,7 @@ impl<'a> Gen<'a> {
             if let Some(ty @ Ty::Array { of, len }) = decl {
                 self.make_array(target.pos, reg, (of, len), init, &name)?;
                 let term = self.fresh(ty);
+                self.watch.value(target.pos, decl, ty);
                 self.vars.push(Var { name, reg, decl, now: ty, term });
                 continue;
             }
@@ -1284,6 +1349,7 @@ impl<'a> Gen<'a> {
                 self.copy(pos, reg, v.ty)?;
             }
             let now = self.fits(init.pos, &v, decl.unwrap_or(v.ty), &name)?;
+            self.watch.value(target.pos, decl, now);
             self.vars.push(Var { name, reg, decl, now, term: v.term });
         }
         let mut v = self.body(pos, body, Some(d))?;
@@ -1590,6 +1656,7 @@ impl<'a> Gen<'a> {
         };
         let v = self.expr(value, Some(reg))?;
         self.vars[i].now = self.fits(value.pos, &v, decl, &name)?;
+        self.watch.value(target.pos, Some(decl), self.vars[i].now);
         self.vars[i].term = v.term;
         Ok(if v.ty == Ty::Never { Self::never(reg) } else { Self::nil(reg) })
     }
@@ -1678,6 +1745,7 @@ impl<'a> Gen<'a> {
         let top = self.code.len() as u16;
         let range = Range::new(ra.lo, rb.hi - 1);
         let at = self.fresh(Ty::Int(range));
+        self.watch.value(name.pos, None, Ty::Int(range));
         self.facts.extend([Fact::le(&a, &at), Fact::lt(&at, &b)]);
         self.vars.push(var(range, at.clone()));
         for e in &invs {
