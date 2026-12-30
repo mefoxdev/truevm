@@ -24,7 +24,7 @@ impl Budget {
         self.0.get() == 0
     }
     /// Returns false once the budget is gone.
-    fn spend(&self, work: usize) -> bool {
+    pub fn spend(&self, work: usize) -> bool {
         self.0.set(self.0.get().saturating_sub(work as u64));
         !self.empty()
     }

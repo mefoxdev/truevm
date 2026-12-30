@@ -1,3 +1,4 @@
+use crate::record::{Count, Struct};
 use std::fmt;
 use std::str::FromStr;
 
@@ -18,6 +19,7 @@ codes!(
     LdI, LdK, Mov, Add, Sub, Mul, Div, Rem, AddI, Lt, Le, Eq, Ne, Jmp, Jz, Jnz, JLt, JLe, JEq,
     JNe, Back, ForLoop, WrapS, WrapU, Clamp, Check, Call, Host, Ret, Array, Fill, Load, Store, Len,
     Copy, Slice, Same, Pack, Join, Digits, Mark, Release, Keep,
+    Get, Put, Inner, Text, SetText,
 );
 
 /// One instruction, 8 bytes.
@@ -49,6 +51,8 @@ pub enum Type {
     Int { lo: i64, hi: i64 },
     /// `len` is None when any length will do.
     Array { of: Elem, len: Option<u32> },
+    /// `id` is the number of the struct in its signature.
+    Struct { id: u16, count: Count },
 }
 
 /// What an array can hold.
@@ -117,6 +121,10 @@ impl ArrayRef {
         let fits = (0..=Self::MAX_LEN as i64).contains(&len);
         fits.then_some(ArrayRef(self.0 & 0xF00_0000 | len))
     }
+    /// This array at the place of another one.
+    pub(crate) fn moved(self, to: ArrayRef) -> ArrayRef {
+        ArrayRef(self.0 & 0xFFF_FFFF | (to.place() << 28) as i64)
+    }
     /// Elements `from..to`; None if they are not all there.
     pub(crate) fn slice(self, from: i64, to: i64) -> Option<ArrayRef> {
         let place = self.place().wrapping_add(from as u64);
@@ -135,7 +143,7 @@ impl ArrayRef {
     fn place(self) -> u64 {
         self.0 as u64 >> 28
     }
-    fn first(self) -> usize {
+    pub(crate) fn first(self) -> usize {
         (self.place() << self.log() >> 6) as usize
     }
     /// The first slot after the last element.
@@ -145,6 +153,18 @@ impl ArrayRef {
     /// Compares the places of two arrays with elements of one size.
     pub(crate) fn is_before(self, o: ArrayRef) -> bool {
         self.place() < o.place()
+    }
+    /// A part of a struct: `field` says what lies there and how many slots from the
+    /// beginning, `head` slots stand before it and belong to it.
+    pub(crate) fn inner(self, field: ArrayRef, head: usize) -> Option<ArrayRef> {
+        let end = field.first() + head + field.slots();
+        (self.log() == 6 && end <= self.len() as usize)
+            .then(|| field.at(self.first().wrapping_add(field.first() + head)))
+    }
+    /// The slots of whole numbers, if that is what this array holds.
+    pub(crate) fn numbers(self, stack: &[i64]) -> Option<std::ops::Range<usize>> {
+        let at = self.first()..self.first() + self.len() as usize;
+        (self.log() == 6 && at.end <= stack.len()).then_some(at)
     }
     /// How many slots the elements take when the first one starts a slot.
     pub fn slots(self) -> usize {
@@ -202,8 +222,8 @@ impl Type {
             Type::Nil => true,
             Type::Bool => v == 0 || v == 1,
             Type::Int { lo, hi } => lo <= v && v <= hi,
-            // A number from outside is never a reference to an array.
-            Type::Array { .. } => false,
+            // A number from outside is never a reference.
+            Type::Array { .. } | Type::Struct { .. } => false,
         }
     }
 }
@@ -227,6 +247,8 @@ impl fmt::Display for Type {
             }
             Type::Array { of, len: Some(n) } => write!(f, "{}[{n}]", Type::from(of)),
             Type::Array { of, len: None } => write!(f, "{}[]", Type::from(of)),
+            // Its name stands in the signature, see `Sig::type_name`.
+            Type::Struct { id, count } => write!(f, "struct {id}{count}"),
         }
     }
 }
@@ -236,6 +258,19 @@ pub struct Sig {
     pub name: String,
     pub params: Vec<Type>,
     pub ret: Type,
+    /// The structs that the types refer to.
+    pub structs: Vec<Struct>,
+}
+
+impl Sig {
+    pub fn type_name(&self, t: Type) -> String {
+        match t {
+            Type::Struct { id, count } => {
+                format!("{}{count}", self.structs.get(id as usize).map_or("?", |s| &s.name))
+            }
+            t => t.to_string(),
+        }
+    }
 }
 
 impl FromStr for Type {
@@ -249,7 +284,7 @@ impl FromStr for Type {
             let of = match of.parse()? {
                 Type::Bool => Elem::Bool,
                 Type::Int { lo, hi } => Elem::Int { lo, hi },
-                Type::Array { .. } => return Err(format!("{s}: an array cannot hold arrays")),
+                Type::Array { .. } | Type::Struct { .. } => return Err(format!("{s}: an array cannot hold arrays")),
                 Type::Nil => return Err(format!("{s}: an array cannot hold nil")),
             };
             let max = ArrayRef::MAX_LEN;
@@ -294,8 +329,9 @@ impl FromStr for Type {
 /// `type:name type type ..`, for example `uint8:health int16`.
 impl fmt::Display for Sig {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}:{}", self.ret, self.name)?;
-        self.params.iter().try_for_each(|t| write!(f, " {t}"))
+        write!(f, "{}:{}", self.type_name(self.ret), self.name)?;
+        self.params.iter().try_for_each(|&t| write!(f, " {}", self.type_name(t)))?;
+        self.structs.iter().try_for_each(|s| write!(f, " {s}"))
     }
 }
 
@@ -303,22 +339,49 @@ impl FromStr for Sig {
     type Err = String;
 
     /// Reads what `extern` takes in the language: `uint8:health int16:id`.
-    /// Parameter names are optional.
+    /// Parameter names are optional. If a type is a struct, its declaration follows:
+    /// `nil:save player:p (struct:player str[..16]:name uint16:coins)`.
     fn from_str(s: &str) -> Result<Sig, String> {
-        let mut words = s.split_whitespace();
+        let from = s.find("(struct:").unwrap_or(s.len());
+        let declared = s[from..].split_inclusive(')').filter(|d| !d.trim().is_empty());
+        let structs = declared.map(Struct::parse).collect::<Result<Vec<_>, _>>()?;
+        let parse = |t: &str| {
+            let (name, count) = t.split_once('[').map_or((t, None), |(n, c)| (n, c.strip_suffix(']')));
+            let Some(id) = structs.iter().position(|s| s.name == name) else { return t.parse() };
+            let count = match count {
+                None => Count::One,
+                Some("") => Count::Any,
+                Some(n) => Count::Exactly(n.parse().map_err(|_| format!("{t}: the length must be a number"))?),
+            };
+            Ok(Type::Struct { id: id as u16, count })
+        };
+        let mut words = s[..from].split_whitespace();
         let head = words.next().unwrap_or("");
         let (ret, name) = match head.rsplit_once(':') {
-            Some((ret, name)) if !name.is_empty() => (ret.parse()?, name.to_string()),
+            Some((ret, name)) if !name.is_empty() => (parse(ret)?, name.to_string()),
             _ => return Err(format!("expected type:name type:arg .., found {s:?}")),
         };
-        let param = |w: &str| match w.split(':').next().unwrap_or(w).parse()? {
+        let param = |w: &str| match parse(w.split(':').next().unwrap_or(w))? {
             Type::Nil => Err("a parameter cannot have type nil".to_string()),
             t => Ok(t),
         };
-        if let Type::Array { .. } = ret {
+        if let Type::Array { .. } | Type::Struct { .. } = ret {
             return Err(NO_HOST_RETURN.to_string());
         }
-        Ok(Sig { name, params: words.map(param).collect::<Result<_, _>>()?, ret })
+        let mut sig = Sig { name, params: words.map(param).collect::<Result<_, _>>()?, ret, structs: vec![] };
+        // Numbered in the order they are used, whatever the order of the text.
+        let mut order = Vec::new();
+        for t in &mut sig.params {
+            if let Type::Struct { id, .. } = t {
+                let i = order.iter().position(|o| o == id).unwrap_or(order.len());
+                if i == order.len() {
+                    order.push(*id);
+                }
+                *id = i as u16;
+            }
+        }
+        sig.structs = order.into_iter().map(|id| structs[id as usize].clone()).collect();
+        Ok(sig)
     }
 }
 
@@ -355,7 +418,7 @@ impl fmt::Display for DecodeError {
 /// The host reads the script's arrays and has nowhere to put its own.
 pub(crate) const NO_HOST_RETURN: &str = "a host function cannot return an array";
 
-const MAGIC: &[u8; 4] = b"TVM2";
+const MAGIC: &[u8; 4] = b"TVM3";
 const NO_GUARD: u16 = u16::MAX;
 
 impl Module {
@@ -377,6 +440,11 @@ impl Module {
                     ty(o, of.into());
                     n(o, len.unwrap_or(0) as usize);
                 }
+                Type::Struct { id, count } => {
+                    o.push(4);
+                    n(o, id as usize);
+                    n(o, match count { Count::Any => 0, Count::One => u32::MAX as usize, Count::Exactly(len) => len as usize });
+                }
             }
         }
         fn sig(o: &mut Vec<u8>, s: &Sig) {
@@ -385,6 +453,10 @@ impl Module {
             n(o, s.params.len());
             s.params.iter().for_each(|&t| ty(o, t));
             ty(o, s.ret);
+            // As text: a declaration is short, and there is one way to read it.
+            let structs: String = s.structs.iter().map(Struct::to_string).collect();
+            n(o, structs.len());
+            o.extend(structs.as_bytes());
         }
         let o = &mut MAGIC.to_vec();
         n(o, self.consts.len());
@@ -483,21 +555,31 @@ impl Reader<'_> {
                 let len = Some(self.n()?).filter(|n| *n != 0);
                 Ok(Type::Array { of, len })
             }
+            4 => {
+                let id = u16::try_from(self.n()?).map_err(|_| DecodeError("unknown struct"))?;
+                let count = match self.n()? { 0 => Count::Any, u32::MAX => Count::One, n => Count::Exactly(n) };
+                Ok(Type::Struct { id, count })
+            }
             _ => Err(DecodeError("unknown type")),
         }
     }
-    fn sig(&mut self) -> Result<Sig, DecodeError> {
+    fn text(&mut self) -> Result<&str, DecodeError> {
         let len = self.n()? as usize;
         if len > self.0.len() {
             return Err(DecodeError("truncated"));
         }
         let (name, rest) = self.0.split_at(len);
-        let name = std::str::from_utf8(name).map_err(|_| DecodeError("name is not UTF-8"))?;
         self.0 = rest;
+        std::str::from_utf8(name).map_err(|_| DecodeError("name is not UTF-8"))
+    }
+    fn sig(&mut self) -> Result<Sig, DecodeError> {
+        let name = self.text()?.to_string();
         let mut params = Vec::new();
         for _ in 0..self.n()? {
             params.push(self.ty()?);
         }
-        Ok(Sig { name: name.to_string(), params, ret: self.ty()? })
+        let ret = self.ty()?;
+        let structs = self.text()?.split_inclusive(')').map(Struct::parse).collect::<Result<_, _>>();
+        Ok(Sig { name, params, ret, structs: structs.map_err(|_| DecodeError("damaged struct"))? })
     }
 }

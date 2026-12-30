@@ -10,7 +10,7 @@ mod source;
 
 use std::process::ExitCode;
 use truelisp::{Ty, MAIN};
-use truevm::{Arg, Elem, Host, Instance, Limits, Module, Sig, Type, Value, View};
+use truevm::{Arg, Count, Elem, Host, Instance, Limits, Module, Sig, Type, Value, View};
 
 const HELP: &str = "\
 tvm '(+ 1 2)'                    run code given on the command line
@@ -140,11 +140,19 @@ fn exec(m: Module, limits: Limits, func: &str, args: &[&str]) -> Result<(), Stri
         })?;
     let mut vm = Instance::new(m, host, limits).map_err(|e| e.to_string())?;
     let v = vm.call_with(func, args).map_err(|t| format!("trap: {t}"))?;
-    match sig.map(|s| s.ret) {
-        Some(Type::Bool) => println!("{} : bool", v == 1),
-        Some(t @ Type::Int { .. }) => println!("{v} : {}", Ty::from_vm(t)),
-        Some(t @ Type::Array { .. }) => println!("{} : {}", array(vm.result(), is_text(t)), Ty::from_vm(t)),
-        _ => {}
+    let Some(sig) = sig else { return Ok(()) };
+    let ty = Ty::of(&sig, sig.ret);
+    match sig.ret {
+        Type::Nil => {}
+        Type::Bool => println!("{} : bool", v == 1),
+        Type::Int { .. } => println!("{v} : {ty}"),
+        Type::Array { .. } => println!("{} : {ty}", array(vm.result(), is_text(sig.ret))),
+        Type::Struct { id, count } => {
+            let st = &sig.structs[id as usize];
+            let slots: Vec<i64> = vm.result().iter().collect();
+            let all: Vec<String> = slots.chunks(st.slots()).map(|s| st.show(s)).collect();
+            println!("{} : {ty}", if count == Count::One { all.concat() } else { format!("[{}]", all.join(" ")) });
+        }
     }
     Ok(())
 }
@@ -172,6 +180,6 @@ fn list(m: &Module) {
 }
 
 fn show(s: &Sig) -> String {
-    let params: Vec<_> = s.params.iter().map(|&t| Ty::from_vm(t).to_string()).collect();
-    format!("{}: ({}) -> {}", s.name, params.join(", "), Ty::from_vm(s.ret))
+    let params: Vec<_> = s.params.iter().map(|&t| Ty::of(s, t).to_string()).collect();
+    format!("{}: ({}) -> {}", s.name, params.join(", "), Ty::of(s, s.ret))
 }

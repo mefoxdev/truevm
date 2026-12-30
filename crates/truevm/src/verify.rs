@@ -1,4 +1,5 @@
 use crate::bytecode::{ArrayRef, Code, Elem, Module, Type, NO_HOST_RETURN};
+use crate::record::{Field, Struct};
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,7 +32,23 @@ pub fn verify(m: &Module) -> Result<(), VerifyError> {
             }
         }
     }
-    if m.hosts.iter().any(|s| matches!(s.ret, Type::Array { .. })) {
+    for s in m.hosts.iter().chain(m.funcs.iter().map(|f| &f.sig)) {
+        let known = |t: &Type| !matches!(t, Type::Struct { id, .. } if *id as usize >= s.structs.len());
+        if !s.params.iter().chain([&s.ret]).all(known) {
+            return Err(top("unknown struct"));
+        }
+        for st in &s.structs {
+            let sane = |f: &Field| match *f {
+                Field::One(of) | Field::Array(of, _) => of.range().0 <= of.range().1,
+                Field::Text(_) => true,
+            };
+            let slots = st.fields.iter().try_fold(0usize, |n, (_, f)| n.checked_add(f.slots()));
+            if !slots.is_some_and(|n| (1..=Struct::MAX_SLOTS).contains(&n)) || !st.fields.iter().all(|(_, f)| sane(f)) {
+                return Err(top("impossible struct"));
+            }
+        }
+    }
+    if m.hosts.iter().any(|s| matches!(s.ret, Type::Array { .. } | Type::Struct { .. })) {
         return Err(top(NO_HOST_RETURN));
     }
     for f in &m.funcs {
@@ -45,7 +62,7 @@ pub fn verify(m: &Module) -> Result<(), VerifyError> {
         }
         if let Some(g) = f.guard {
             match m.funcs.get(g as usize) {
-                Some(g) if g.sig.params == f.sig.params && g.sig.ret == Type::Bool => {}
+                Some(g) if g.sig.params == f.sig.params && g.sig.ret == Type::Bool && f.sig.structs.starts_with(&g.sig.structs) => {}
                 _ => return bad(0, "guard does not match the function"),
             }
         }
@@ -106,7 +123,7 @@ pub fn verify(m: &Module) -> Result<(), VerifyError> {
                 Store => reg(op.a) && reg(op.b) && reg(op.c),
                 // a = dst, b = array
                 Len => reg(op.a) && reg(op.b),
-                // a = array to change, b = array to copy, of the same length
+                // a = array to change, b = array to copy, as often as it fits
                 Copy => reg(op.a) && reg(op.b),
                 // a = dst, b = array, c = first of two registers: from and to
                 Slice => reg(op.a) && reg(op.b) && (op.c as usize) + 1 < f.nregs as usize,
@@ -122,6 +139,15 @@ pub fn verify(m: &Module) -> Result<(), VerifyError> {
                 }
                 // a = dst, b = number to write in decimal
                 Digits => reg(op.a) && reg(op.b),
+                // a = dst, b = struct, c = slot
+                Get => reg(op.a) && reg(op.b),
+                // a = struct, b = slot, c = value
+                Put => reg(op.a) && reg(op.c),
+                // a = dst, b = struct, c = constant index: layout of an array or
+                // of the longest text, placed at its slot
+                Inner | Text => reg(op.a) && reg(op.b) && (op.c as usize) < m.consts.len(),
+                // a = struct, b = text, c as for Text
+                SetText => reg(op.a) && reg(op.b) && (op.c as usize) < m.consts.len(),
                 // a = how far the arena has grown
                 Mark | Release => reg(op.a),
                 // a = array to keep, also dst; b = mark to go back to

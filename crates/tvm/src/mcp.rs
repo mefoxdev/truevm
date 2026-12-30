@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use truelisp::{Error, Ty, MAIN};
-use truevm::{Arg, Elem, Host, Instance, Limits, Type};
+use truevm::{Arg, Count, Elem, Field, Host, Instance, Item, Limits, Sig, Struct, Type};
 
 const VERSION: &str = "2026-07-28";
 /// Revisions with a handshake, the latest first.
@@ -47,7 +47,8 @@ TrueLisp is a small typed Lisp for scripts inside other programs. A type stands 
   (ensures (<= result balance))
   (- balance amount))
 (withdraw 100 30)
-Types: int8, uint12 (any size), int[0..100] (any range), bool, uint8[4] or uint8[] (arrays), str (the same as uint8[]).
+Types: int8, uint12 (any size), int[0..100] (any range), bool, uint8[4] or uint8[] (arrays), str (the same as uint8[]), structs:
+(struct:player str[..16]:name int[0..100]:hp) (let (player:p (type:player \"Fox\" 100)) (set (at:hp p) 50) (at:hp p))
 Forms: (let (x 1 int8:y 2) ..) only y can be set, (set y 3), (if c a b), (while c ..), (for i 0 n ..), (do ..), (and ..) (or ..) (not x), + - * / % < <= > >= = !=, (at a i), (len a), (slice a from to), (set (at a i) x), \"text\", (type:uint8[] 1 2), (type:str \"n = \" n).
 The compiler refuses code that might overflow, divide by zero or leave an array. Test the value first, or narrow it: (clamp:uint8 x), (check:uint8 x), (wrap:uint8 x). Loops can need (invariant ..).
 Use `check` after every change, `run` to try a function, `explain` for a message, `book` for more. The book is in Russian.";
@@ -240,8 +241,8 @@ fn tools() -> Vec<Json> {
                 "code": code(),
                 "function": text("Name of the function; by default main, that is all top-level expressions."),
                 "arguments": map! {
-                    "type": "array", "description": "Numbers, booleans, strings for str parameters, arrays for array parameters.",
-                    "items": map! { "type": vec!["integer", "boolean", "string", "array"] },
+                    "type": "array", "description": "Numbers, booleans, strings for str parameters, arrays for array parameters, objects for structs.",
+                    "items": map! { "type": vec!["integer", "boolean", "string", "array", "object"] },
                 },
                 "fuel": map! {
                     "type": "integer", "minimum": 1, "maximum": MAX_FUEL, "default": DEFAULT_FUEL,
@@ -422,7 +423,14 @@ fn run_tool(s: &Source, checked: Checked, args: &Json) -> Output {
     };
     let mut arrays: Vec<Vec<i64>> = Vec::new();
     for (i, (x, t)) in given.iter().zip(&sig.params).enumerate() {
-        let bad = || format!("argument {} must be {t}, but it is {x}", i + 1);
+        let bad = || format!("argument {} must be {}, but it is {x}", i + 1, sig.type_name(*t));
+        if let Type::Struct { id, count } = t {
+            let st = &sig.structs[*id as usize];
+            let all: Vec<&Json> = if *count == Count::One { vec![x] } else { x.list().iter().collect() };
+            let packed = all.into_iter().map(|x| pack(st, x)).collect::<Result<Vec<_>, _>>();
+            arrays.push(packed.map_err(|e| format!("argument {}: {e}", i + 1))?.concat());
+            continue;
+        }
         arrays.push(match (x, t) {
             (Json::Str(text), Type::Array { .. }) => text.bytes().map(i64::from).collect(),
             (Json::List(l), Type::Array { .. }) => l.iter().map(number).collect::<Option<_>>().ok_or_else(bad)?,
@@ -432,7 +440,7 @@ fn run_tool(s: &Source, checked: Checked, args: &Json) -> Output {
     }
     let before = arrays.clone();
     let list: Vec<Arg> = arrays.iter_mut().zip(&sig.params).map(|(a, t)| match t {
-        Type::Array { .. } => Arg::from(a),
+        Type::Array { .. } | Type::Struct { .. } => Arg::from(a),
         _ => Arg::from(a[0]),
     }).collect();
     let limits = Limits { fuel: fuel as u64, ..Limits::default() };
@@ -449,13 +457,15 @@ fn run_tool(s: &Source, checked: Checked, args: &Json) -> Output {
         Type::Bool => (value == 1).into(),
         Type::Int { .. } => value.into(),
         Type::Array { of, .. } => array(of, &vm.result().iter().collect::<Vec<_>>()),
+        Type::Struct { .. } => structs(&sig, sig.ret, &vm.result().iter().collect::<Vec<_>>()),
     };
-    let ty = Ty::from_vm(sig.ret).to_string();
+    let ty = Ty::of(&sig, sig.ret).to_string();
     let mut text = format!("{value} : {ty}\nfuel used: {used} of {fuel}");
     let mut data = vec![("value".to_string(), value), ("type".into(), ty.into()), ("fuel_used".into(), (used as i64).into())];
     if arrays != before {
         let after = |(a, t): (&Vec<i64>, &Type)| match t {
             Type::Array { of, .. } => array(*of, a),
+            Type::Struct { .. } => structs(&sig, *t, a),
             _ => a[0].into(),
         };
         let after: Json = arrays.iter().zip(&sig.params).map(after).collect::<Vec<_>>().into();
@@ -463,6 +473,41 @@ fn run_tool(s: &Source, checked: Checked, args: &Json) -> Output {
         data.push(("arguments_after".into(), after));
     }
     Ok((text, Some(Json::Map(data))))
+}
+
+/// A struct from an object or from the values of its fields in order.
+fn pack(st: &Struct, x: &Json) -> Result<Vec<i64>, String> {
+    let number = |x: &Json| if let Json::Bool(b) = x { Some(*b as i64) } else { x.int() };
+    let item = |(i, (name, f)): (usize, &(String, Field))| {
+        let x = if let Json::Map(_) = x { &x[name.as_str()] } else { &x[i] };
+        let bad = || format!("{}:{name} must be {f}, but it is {x}", st.name);
+        Ok(match (f, x) {
+            (Field::One(Elem::Bool), Json::Bool(b)) => Item::Bool(*b),
+            (Field::One(_), x) => Item::Number(x.int().ok_or_else(bad)?),
+            (Field::Array(..), Json::List(l)) => Item::Array(l.iter().map(number).collect::<Option<_>>().ok_or_else(bad)?),
+            (Field::Text(_), Json::Str(t)) => Item::Text(t.clone().into_bytes()),
+            _ => return Err(bad()),
+        })
+    };
+    st.pack(&st.fields.iter().enumerate().map(item).collect::<Result<Vec<_>, String>>()?)
+}
+
+fn structs(sig: &Sig, t: Type, slots: &[i64]) -> Json {
+    let Type::Struct { id, count } = t else { return Json::Null };
+    let st = &sig.structs[id as usize];
+    let one = |slots: &[i64]| {
+        let items = st.fields.iter().zip(st.unpack(slots)).map(|((name, f), item)| {
+            (name.clone(), match item {
+                Item::Number(n) => n.into(),
+                Item::Bool(b) => b.into(),
+                Item::Text(t) => String::from_utf8_lossy(&t).into_owned().into(),
+                Item::Array(a) => array(if let Field::Array(of, _) = f { *of } else { Elem::Bool }, &a),
+            })
+        });
+        Json::Map(items.collect())
+    };
+    let mut all: Vec<Json> = slots.chunks(st.slots()).take(SHOWN).map(one).collect();
+    if count == Count::One { all.pop().unwrap_or(Json::Null) } else { all.into() }
 }
 
 /// Bytes that are text become a string. Long arrays are cut.

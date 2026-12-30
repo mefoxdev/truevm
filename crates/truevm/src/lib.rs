@@ -9,9 +9,11 @@ mod bytecode;
 mod arena;
 mod interp;
 mod lend;
+mod record;
 mod verify;
 
 pub use bytecode::{ArrayRef, Code, DecodeError, Elem, Func, Module, Op, Sig, Type};
+pub use record::{Count, Field, Item, Struct};
 pub use lend::{Arg, Element, HostArray, Value, View};
 pub use interp::{Host, Instance, Limits, LinkError, Trap};
 pub use verify::{verify, VerifyError};

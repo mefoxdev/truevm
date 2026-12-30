@@ -1,5 +1,5 @@
 use std::fmt;
-use truevm::{Elem, Type};
+use truevm::{Count, Elem, Sig, Struct, Type};
 
 pub const MIN: i128 = i64::MIN as i128;
 pub const MAX: i128 = i64::MAX as i128;
@@ -105,11 +105,35 @@ pub enum Ty {
     Int(Range),
     /// `len` is None when it is not known until the program runs.
     Array { of: Elem, len: Option<u32> },
+    /// `id` is the number of the struct in the program.
+    Struct { id: u16, count: Count, name: Name },
+}
+
+/// The name of a struct, small enough to be copied around with its type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Name([u8; Name::LONGEST], u8);
+
+impl Name {
+    pub const LONGEST: usize = 40;
+
+    /// None if the name is too long.
+    pub fn new(s: &str) -> Option<Name> {
+        let mut bytes = [0; Name::LONGEST];
+        bytes.get_mut(..s.len())?.copy_from_slice(s.as_bytes());
+        Some(Name(bytes, s.len() as u8))
+    }
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0[..self.1 as usize]).unwrap_or("?")
+    }
 }
 
 impl Ty {
     pub fn is_array(self) -> bool {
         matches!(self, Ty::Array { .. })
+    }
+    /// Whether a register holds a reference to memory instead of the value.
+    pub fn is_ref(self) -> bool {
+        matches!(self, Ty::Array { .. } | Ty::Struct { .. })
     }
     /// The type of an array's elements.
     pub fn elem(of: Elem) -> Ty {
@@ -125,6 +149,9 @@ impl Ty {
             (Ty::Int(a), Ty::Int(b)) => a.within(b),
             (Ty::Array { of: a, len: n }, Ty::Array { of: b, len: m }) => {
                 Ty::elem(a).within(Ty::elem(b)) && (m.is_none() || n == m)
+            }
+            (Ty::Struct { id: a, count: n, .. }, Ty::Struct { id: b, count: m, .. }) => {
+                a == b && (n == m || (m == Count::Any && n != Count::One))
             }
             (a, b) => a == b,
         }
@@ -142,15 +169,32 @@ impl Ty {
                 };
                 Some(Ty::Array { of, len: n.filter(|_| n == m) })
             }
+            (Ty::Struct { id, count: n, name }, Ty::Struct { id: b, count: m, .. }) if id == b => {
+                let count = if n == m { n } else { Count::Any };
+                ((n == Count::One) == (m == Count::One)).then_some(Ty::Struct { id, count, name })
+            }
             (a, b) => (a == b).then_some(a),
         }
     }
+    /// Structs keep their number in the program, see `sig` in the compiler.
     pub fn vm(self) -> Type {
         match self {
             Ty::Never | Ty::Nil => Type::Nil,
             Ty::Bool => Type::Bool,
             Ty::Int(r) => Type::Int { lo: r.lo as i64, hi: r.hi as i64 },
             Ty::Array { of, len } => Type::Array { of, len },
+            Ty::Struct { id, count, .. } => Type::Struct { id, count },
+        }
+    }
+
+    /// A type from a signature.
+    pub fn of(sig: &Sig, t: Type) -> Ty {
+        match t {
+            Type::Struct { id, count } => {
+                let name = sig.structs.get(id as usize).and_then(|s: &Struct| Name::new(&s.name));
+                Ty::Struct { id, count, name: name.unwrap_or(Name([b'?'; Name::LONGEST], 1)) }
+            }
+            t => Ty::from_vm(t),
         }
     }
 
@@ -160,6 +204,7 @@ impl Ty {
             Type::Bool => Ty::Bool,
             Type::Int { lo, hi } => Ty::Int(Range::new(lo as i128, hi as i128)),
             Type::Array { of, len } => Ty::Array { of, len },
+            Type::Struct { .. } => Ty::Nil, // see `of`
         }
     }
 
@@ -183,6 +228,7 @@ impl fmt::Display for Ty {
                 }
                 Ok(())
             }
+            Ty::Struct { name, count, .. } => write!(f, "{}{count}", name.as_str()),
             t => write!(f, "{}", t.vm()),
         }
     }

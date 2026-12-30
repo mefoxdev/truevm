@@ -6,6 +6,8 @@ const SOURCES: &[&str] = &[
     include_str!("../../../examples/mod.tl"),
     include_str!("../../../examples/arrays.tl"),
     include_str!("../../../examples/text.tl"),
+    include_str!("../../../examples/structs.tl"),
+    include_str!("../../../examples/embed/player.tl"),
     include_str!("../../../bench/bench.tl"),
     include_str!("scripts/ball.tl"),
     include_str!("scripts/life.tl"),
@@ -101,7 +103,11 @@ fn hostile_source_cannot_stall_the_host() {
     let nested = format!("(fn:g int8[1]:a (wrap:int1 (at a 0))) (fn:f int8[1]:a {})", nested.repeat(150));
     // Text joined from thousands of pieces of unknown length.
     let text = format!("(fn:t uint8:n str:s (type:str{}))", " n s".repeat(8000));
-    for src in [hard.clone(), chain + "(fn:f1500 1)", ring, nested, text] {
+    // Every write to one struct makes another one unknown, field by field.
+    let fields: String = (0..2500).map(|i| format!(" int8:a{i}")).collect();
+    let writes: String = (0..1200).map(|i| format!("(set (at:a{i} p) 1)")).collect();
+    let structs = format!("(struct:s{fields}) (fn:f s:p s:q {writes})");
+    for src in [hard.clone(), chain + "(fn:f1500 1)", ring, nested, text, structs] {
         let start = Instant::now();
         truelisp::compile(&src).unwrap();
         assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());

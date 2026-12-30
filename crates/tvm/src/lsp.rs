@@ -313,6 +313,11 @@ impl View {
                 let from = if s.head(form) == "extern" { "\nфункция хоста" } else { "" };
                 format!("{}{from}\n{}", code(&top), s.comment(form))
             }
+            Def::Struct(form) => format!("{}\n{}", code(s.str(form)), s.comment(form)),
+            Def::Field(f) => {
+                let owner = s.nodes[f].up.map_or("", |up| s.head(up).trim_start_matches("struct:"));
+                format!("{}\nполе {owner}", code(s.str(f)))
+            }
             Def::Var(d) => {
                 let (name, declared) = (s.name(d).0, s.str(d).rsplit_once(':').map(|(t, _)| t));
                 match (declared, self.value(used)) {
@@ -351,7 +356,7 @@ impl View {
             None => String::new(),
         };
         // The value of the whole form for its first word, or of the expression.
-        let whole = is_head.filter(|_| !matches!(s.definition(i), Some(Def::Fn(f)) if Some(f) == node.up));
+        let whole = is_head.filter(|_| !matches!(s.definition(i), Some(Def::Fn(f) | Def::Struct(f)) if Some(f) == node.up));
         if s.definition(i).is_none() || whole.is_some() {
             if let Some((_, ty)) = self.value(whole.unwrap_or(i)).filter(|v| v.1 != Ty::Nil) {
                 text = format!("{}\n\nзначение: `{ty}`", text.trim_end());
@@ -367,7 +372,8 @@ impl View {
     fn definition(&self, at: usize, uri: Json) -> Option<Json> {
         let s = &self.s;
         let i = match s.definition(s.at(at)?)? {
-            Def::Var(i) => i,
+            Def::Var(i) | Def::Field(i) => i,
+            Def::Struct(form) => *s.nodes[form].items.first()?,
             Def::Fn(form) => s.function_name(form)?,
         };
         let (name, start) = s.name(i);
@@ -404,6 +410,7 @@ impl View {
 
     fn completion(&self, at: usize) -> Vec<Json> {
         const FUNCTION: i64 = 3;
+        const FIELD: i64 = 5;
         const VARIABLE: i64 = 6;
         const KEYWORD: i64 = 14;
         const TYPE: i64 = 25;
@@ -426,6 +433,9 @@ impl View {
             });
         };
         let types = |add: &mut dyn FnMut(usize, &str, i64, String, String), from: usize| {
+            for (form, name) in s.structs() {
+                add(from, name, TYPE, "структура".into(), code(s.str(form)));
+            }
             for t in book::TYPES {
                 let about = book::form(t).first().map_or(String::new(), |(_, what)| plain(what));
                 add(from, t, TYPE, "тип".into(), about);
@@ -435,6 +445,15 @@ impl View {
         if let Some((kind, _)) = written.split_once(':') {
             if matches!(kind, "type" | "check" | "clamp" | "wrap") {
                 types(&mut add, start + kind.len() + 1);
+            } else if kind == "at" {
+                let mut seen = Vec::new();
+                for f in s.structs().flat_map(|(form, _)| s.fields(form)) {
+                    let name = s.name(f).0;
+                    if !seen.contains(&name) {
+                        seen.push(name);
+                        add(start + 3, name, FIELD, s.str(f).rsplit_once(':').map_or("", |(t, _)| t).into(), String::new());
+                    }
+                }
             }
             return out;
         }
@@ -470,21 +489,28 @@ impl View {
     fn symbols(&self, tree: bool, uri: Json) -> Vec<Json> {
         const FUNCTION: i64 = 12;
         const INTERFACE: i64 = 11;
+        const STRUCT: i64 = 23;
         let s = &self.s;
         let symbol = |(form, name): (usize, &str)| {
             let node = &s.nodes[form];
             let whole = range(s, node.start, node.end, self.units);
-            let kind = if s.head(form) == "extern" { INTERFACE } else { FUNCTION };
+            let kind = match s.head(form) {
+                "extern" => INTERFACE,
+                h if h.starts_with("struct:") => STRUCT,
+                _ => FUNCTION,
+            };
             if !tree {
                 return map! { "name": name, "kind": kind, "location": map! { "uri": uri.clone(), "range": whole } };
             }
-            let (name, start) = s.function_name(form).map_or((name, node.start), |w| s.name(w));
+            let (name, start) = s.nodes[form].items.first().filter(|_| kind == STRUCT).copied().or(s.function_name(form)).map_or((name, node.start), |w| s.name(w));
             map! {
                 "name": name, "kind": kind, "detail": self.signature(form), "range": whole,
                 "selectionRange": range(s, start, start + name.len(), self.units),
             }
         };
-        s.functions().map(symbol).collect()
+        let mut all: Vec<_> = s.structs().chain(s.functions()).collect();
+        all.sort();
+        all.into_iter().map(symbol).collect()
     }
 
     fn actions(&self, at: &Json, uri: Json) -> Vec<Json> {

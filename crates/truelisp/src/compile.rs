@@ -12,16 +12,20 @@
 //! variable (`Val::view`) is replaced by a copy when it could outlive the variable
 //! or see it change, so a program cannot tell references from values.
 //!
+//! A struct is a reference to 8-byte slots, see `Struct`. The prover knows each
+//! field of a struct variable as a number of its own (`Var::now` of the unnamed
+//! variables behind it) until something may have changed it.
+//!
 //! Function result types depend on each other, so the whole program is walked
 //! until they stop changing; the code from the last walk is the output.
 
 use crate::prove::{impossible, prove, Budget, Fact, Lin, Sym};
 use crate::reader::{read, Expr, Node};
-use crate::types::{Range, Ty, MAX, MIN};
+use crate::types::{Name, Range, Ty, MAX, MIN};
 use crate::{err, Error, Pos};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use truevm::{ArrayRef, Code, Elem, Func, Module, Op, Sig, Type};
+use truevm::{ArrayRef, Code, Count, Elem, Field, Func, Module, Op, Sig, Struct, Type};
 
 /// Name of the function holding top-level expressions.
 pub const MAIN: &str = "main";
@@ -29,7 +33,7 @@ pub const MAIN: &str = "main";
 const RESERVED: &[&str] = &[
     "fn", "extern", "do", "if", "let", "set", "while", "for", "and", "or", "not", "true", "false",
     "requires", "ensures", "invariant", "prove", "+", "-", "*", "/", "%", "<", "<=", ">", ">=", "=", "!=",
-    "at", "len", "slice", "type",
+    "at", "len", "slice", "type", "struct",
 ];
 
 /// How many cases the prover may examine: for a required proof, and for an
@@ -61,8 +65,11 @@ struct Val {
     term: Lin,
     /// An array that may be the memory of a variable, or a part of it.
     view: bool,
+    /// Of a single struct, what is known about its fields; empty if nothing is.
+    fields: Vec<(Ty, Lin)>,
 }
 
+/// A struct is followed by unnamed variables, one for each of its fields.
 struct Var {
     name: String,
     reg: u16,
@@ -78,6 +85,9 @@ struct Gen<'a, W> {
     watch: &'a mut W,
     fns: &'a [Def<'a>],
     hosts: &'a [Def<'a>],
+    structs: &'a [Struct],
+    /// Variables before this one are parameters: two of them may be the same memory.
+    given: usize,
     writes: &'a Writes,
     module: &'a mut Module,
     literals: &'a mut Literals,
@@ -144,10 +154,22 @@ pub fn compile_watched<W: Watch>(src: &str, watch: &mut W) -> Result<Module, Err
     let forms = read(src)?;
     let (mut fns, mut hosts): (Vec<Def>, Vec<Def>) = (Vec::new(), Vec::new());
     let mut main: Vec<Expr> = Vec::new();
+    let mut structs: Vec<Struct> = Vec::new();
+    for f in &forms {
+        if let Some((h, rest)) = f.form().filter(|(h, _)| *h == "struct" || h.starts_with("struct:")) {
+            let st = go_on!(structure(f.pos, h, rest));
+            if structs.iter().any(|o| o.name == st.name) {
+                go_on!(err(f.pos, format!("{} is already defined", st.name)))
+            }
+            structs.push(st);
+        }
+    }
+    let structs = &structs[..];
     for f in &forms {
         let d = match f.form() {
-            Some((h, rest)) if h == "fn" || h.starts_with("fn:") => go_on!(define(f.pos, h, rest)),
-            Some(("extern", rest)) => go_on!(declare(f.pos, rest)),
+            Some((h, _)) if h == "struct" || h.starts_with("struct:") => continue,
+            Some((h, rest)) if h == "fn" || h.starts_with("fn:") => go_on!(define(structs, f.pos, h, rest)),
+            Some(("extern", rest)) => go_on!(declare(structs, f.pos, rest)),
             _ => {
                 main.push(f.clone());
                 continue;
@@ -204,7 +226,7 @@ pub fn compile_watched<W: Watch>(src: &str, watch: &mut W) -> Result<Module, Err
     loop {
         round += 1;
         let mut module = Module {
-            hosts: hosts.iter().map(|h| sig(h, h.ret.get())).collect(),
+            hosts: hosts.iter().map(|h| sig(structs, h, h.ret.get())).collect(),
             ..Module::default()
         };
         let mut literals = Literals::new();
@@ -220,7 +242,7 @@ pub fn compile_watched<W: Watch>(src: &str, watch: &mut W) -> Result<Module, Err
                 return err(f.pos, "stopped");
             }
             let mut g = Gen {
-                watch: &mut *watch, fns: &fns, hosts: &hosts, writes: &writes, module: &mut module,
+                watch: &mut *watch, structs, given: 0, fns: &fns, hosts: &hosts, writes: &writes, module: &mut module,
                 literals: &mut literals, budget: &budget, grows: false, ghostly: false,
                 code: vec![], vars: vec![], next: 0, nregs: 1,
                 facts: vec![], syms: 0, products: BTreeMap::new(),
@@ -239,7 +261,7 @@ pub fn compile_watched<W: Watch>(src: &str, watch: &mut W) -> Result<Module, Err
                 e
             }));
             watch.result(&f.name, ret);
-            done[i] = Some(Func { sig: sig(f, ret), nregs, guard: guard_of[i], code });
+            done[i] = Some(Func { sig: sig(structs, f, ret), nregs, guard: guard_of[i], code });
             let old = f.ret.get();
             if !ret.within(old) {
                 grew = Some(f);
@@ -329,9 +351,79 @@ fn callees_first(fns: &[Def]) -> Vec<usize> {
     order
 }
 
-fn sig(d: &Def, ret: Ty) -> Sig {
-    let params = d.params.iter().map(|(_, t)| t.vm()).collect();
-    Sig { name: d.name.clone(), params, ret: ret.vm() }
+/// In a signature structs are numbered in the order of their use.
+fn sig(structs: &[Struct], d: &Def, ret: Ty) -> Sig {
+    let mut used: Vec<u16> = Vec::new();
+    let mut vm = |t: Ty| match t {
+        Ty::Struct { id, count, .. } => {
+            let i = used.iter().position(|&u| u == id).unwrap_or(used.len());
+            if i == used.len() {
+                used.push(id);
+            }
+            Type::Struct { id: i as u16, count }
+        }
+        t => t.vm(),
+    };
+    let params = d.params.iter().map(|(_, t)| vm(*t)).collect();
+    let ret = vm(ret);
+    Sig { name: d.name.clone(), params, ret, structs: used.iter().map(|&u| structs[u as usize].clone()).collect() }
+}
+
+/// Reads a type, which may be a struct of the program.
+fn parse_type(structs: &[Struct], s: &str) -> Result<Ty, String> {
+    let (base, count) = s.split_once('[').map_or((s, None), |(b, c)| (b, c.strip_suffix(']')));
+    let Some(id) = structs.iter().position(|st| st.name == base) else {
+        if s.contains("[..") {
+            return Err(format!("{s} can only be a field of a struct; here write str"));
+        }
+        return Ty::parse(s);
+    };
+    let most = ArrayRef::MAX_LEN / structs[id].slots() as u32;
+    let count = match count {
+        None => Count::One,
+        Some("") => Count::Any,
+        Some(n) => match n.parse::<u32>() {
+            Ok(k) if (1..=most).contains(&k) && !n.starts_with(['0', '+']) => Count::Exactly(k),
+            _ => return Err(format!("{s}: the length must be a number between 1 and {most}")),
+        },
+    };
+    Ok(Ty::Struct { id: id as u16, count, name: Name::new(base).unwrap_or(Name::new("?").expect("short")) })
+}
+
+/// `(struct:name type:field ..)`
+fn structure(pos: Pos, head: &str, rest: &[Expr]) -> Result<Struct, Error> {
+    let Some(name) = head.strip_prefix("struct:") else {
+        return err(pos, "a struct needs a name: (struct:name type:field ..)");
+    };
+    if Name::new(name).is_none() {
+        return err(pos, format!("the name of a struct can have at most {} bytes", Name::LONGEST));
+    }
+    let name = check_name(pos, name)?;
+    if name.contains(['[', ']']) || name.parse::<Type>().is_ok() || matches!(&name[..], "int" | "uint" | "array") {
+        return err(pos, format!("{name} cannot be the name of a struct"));
+    }
+    let mut fields: Vec<(String, Field)> = Vec::new();
+    for e in rest {
+        let Some((t, field)) = e.sym().and_then(|s| s.rsplit_once(':')) else {
+            return err(e.pos, "expected type:field, for example int[0..100]:hp");
+        };
+        let field = check_name(e.pos, field)?;
+        if fields.iter().any(|(n, _)| *n == field) {
+            return err(e.pos, format!("field {field} is repeated"));
+        }
+        let kind = t.parse::<Field>().or_else(|m| {
+            err(e.pos, if m.starts_with("unknown type") { format!("{m}; a field cannot be a struct yet") } else { m })
+        })?;
+        fields.push((field, kind));
+    }
+    if fields.is_empty() {
+        return err(pos, format!("struct {name} has no fields"));
+    }
+    let st = Struct { name, fields };
+    if st.slots() > Struct::MAX_SLOTS {
+        return err(pos, format!("struct {} is too big: it takes {} bytes, the limit is {}", st.name, st.slots() * 8, Struct::MAX_SLOTS * 8));
+    }
+    Ok(st)
 }
 
 fn check_name(pos: Pos, name: &str) -> Result<String, Error> {
@@ -349,27 +441,27 @@ fn unknown(name: &str) -> String {
 }
 
 /// Splits `type:name`.
-fn typed(e: &Expr) -> Result<(String, Ty), Error> {
+fn typed(structs: &[Struct], e: &Expr) -> Result<(String, Ty), Error> {
     match e.sym().and_then(|s| s.rsplit_once(':')) {
         Some((t, name)) => {
-            let ty = Ty::parse(t).or_else(|m| err(e.pos, m))?;
+            let ty = parse_type(structs, t).or_else(|m| err(e.pos, m))?;
             Ok((check_name(e.pos, name)?, ty))
         }
         None => err(e.pos, "expected type:name, for example int12:a"),
     }
 }
 
-fn param(e: &Expr) -> Result<(String, Ty), Error> {
-    match typed(e)? {
+fn param(structs: &[Struct], e: &Expr) -> Result<(String, Ty), Error> {
+    match typed(structs, e)? {
         (_, Ty::Nil) => err(e.pos, "a value cannot have type nil"),
         p => Ok(p),
     }
 }
 
-fn params(es: &[Expr]) -> Result<Vec<(String, Ty)>, Error> {
+fn params(structs: &[Struct], es: &[Expr]) -> Result<Vec<(String, Ty)>, Error> {
     let mut out: Vec<(String, Ty)> = Vec::new();
     for e in es {
-        let p = param(e)?;
+        let p = param(structs, e)?;
         if out.iter().any(|(n, _)| *n == p.0) {
             return err(e.pos, format!("parameter {} is repeated", p.0));
         }
@@ -379,7 +471,7 @@ fn params(es: &[Expr]) -> Result<Vec<(String, Ty)>, Error> {
 }
 
 /// `(fn:name type:arg ... body ...)`
-fn define<'a>(pos: Pos, head: &str, rest: &'a [Expr]) -> Result<Def<'a>, Error> {
+fn define<'a>(structs: &[Struct], pos: Pos, head: &str, rest: &'a [Expr]) -> Result<Def<'a>, Error> {
     let Some(name) = head.strip_prefix("fn:") else {
         return err(pos, "a function needs a name: (fn:name type:arg .. body)");
     };
@@ -402,30 +494,31 @@ fn define<'a>(pos: Pos, head: &str, rest: &'a [Expr]) -> Result<Def<'a>, Error> 
     if body.is_empty() {
         return err(pos, format!("function {name} has no body"));
     }
-    let params = params(ps)?;
+    let params = params(structs, ps)?;
     Ok(Def { pos, name: check_name(pos, name)?, params, ret: Cell::new(Ty::Never), requires, ensures, body })
 }
 
 /// `(extern type:name type:arg ...)`
-fn declare(pos: Pos, rest: &[Expr]) -> Result<Def<'_>, Error> {
+fn declare<'a>(structs: &[Struct], pos: Pos, rest: &'a [Expr]) -> Result<Def<'a>, Error> {
     let Some((head, ps)) = rest.split_first() else {
         return err(pos, "expected (extern type:name type:arg ..)");
     };
     if let Some(e) = ps.iter().find(|e| e.list().is_some()) {
         return err(e.pos, "extern cannot have contracts: the compiler does not see host code");
     }
-    let (name, ret) = typed(head)?;
-    let params = params(ps)?;
-    if ret.is_array() {
-        return err(head.pos, "extern cannot return an array: the host only reads arrays, it does not make them");
+    let (name, ret) = typed(structs, head)?;
+    let params = params(structs, ps)?;
+    if ret.is_ref() {
+        return err(head.pos, "extern cannot return an array or a struct: the host only reads them");
     }
     Ok(Def { pos, name, params, ret: Cell::new(ret), requires: vec![], ensures: vec![], body: &[] })
 }
 
-/// The variable that an array, or a slice of one, belongs to.
+/// The variable that an array or a struct, or a part of one, belongs to.
 fn owner(e: &Expr) -> Option<&str> {
     match e.form() {
-        Some(("slice", [array, ..])) => owner(array),
+        Some(("slice" | "at", [array, ..])) => owner(array),
+        Some((h, [x])) if h.starts_with("at:") => owner(x),
         _ => e.sym(),
     }
 }
@@ -442,11 +535,11 @@ fn touches<'e>(e: &'e Expr, local: &mut Vec<&'e str>, out: &mut Vec<(&'e str, Pa
     match e.form() {
         Some(("set", [target, value])) => {
             let name = match target.form() {
-                Some(("at", [array, index])) => {
-                    touches(index, local, out);
-                    array.sym()
+                Some(_) => {
+                    touches(target, local, out);
+                    owner(target)
                 }
-                _ => target.sym(),
+                None => target.sym(),
             };
             out.extend(name.filter(|n| free(local, n)).map(|n| (n, None)));
             touches(value, local, out);
@@ -480,7 +573,7 @@ fn pure(e: &Expr) -> Result<(), Error> {
         Some(("at", _)) => {
             err(e.pos, INSIDE)
         }
-        Some((op, args)) if ALLOWED.contains(&op) => args.iter().try_for_each(pure),
+        Some((op, args)) if ALLOWED.contains(&op) || op.starts_with("at:") => args.iter().try_for_each(pure),
         None if e.list().is_none() => Ok(()),
         _ => err(e.pos, format!("{e} cannot be used in a contract, only arithmetic and logic")),
     }
@@ -512,6 +605,18 @@ const BYTE: Elem = Elem::Int { lo: 0, hi: 255 };
 
 const INSIDE: &str = "a contract cannot look inside an array: only the type of its elements is known";
 
+/// A slot of a struct.
+const SLOT: Elem = Elem::Int { lo: i64::MIN, hi: i64::MAX };
+
+/// The type of a field once it is read.
+fn field_type(f: Field) -> Ty {
+    match f {
+        Field::One(of) => Ty::elem(of),
+        Field::Array(of, n) => Ty::Array { of, len: Some(n) },
+        Field::Text(_) => Ty::Array { of: BYTE, len: None },
+    }
+}
+
 /// How many characters the numbers of a range take in decimal.
 fn digits(r: Range) -> Range {
     let of = |v: i128| v.to_string().len() as i128;
@@ -532,9 +637,10 @@ impl<'a, W: Watch> Gen<'a, W> {
         for (name, ty) in &f.params {
             let reg = self.alloc(f.pos)?;
             let term = self.fresh(*ty);
-            let decl = ty.is_array().then_some(*ty);
-            self.vars.push(Var { name: name.clone(), reg, decl, now: *ty, term });
+            let decl = ty.is_ref().then_some(*ty);
+            self.bind(Var { name: name.clone(), reg, decl, now: *ty, term }, vec![]);
         }
+        self.given = self.vars.len();
         for e in &f.requires {
             if !self.assume(e)? || impossible(&self.facts, EFFORT, self.budget) {
                 return err(e.pos, format!("requires can never hold: {e}"));
@@ -544,8 +650,8 @@ impl<'a, W: Watch> Gen<'a, W> {
         // must be found before the body.
         let mark = self.alloc(f.pos)?;
         let v = self.body(f.pos, f.body, None)?;
-        if v.ty.is_array() || self.grows {
-            self.emit(f.pos, match v.ty.is_array() {
+        if v.ty.is_ref() || self.grows {
+            self.emit(f.pos, match v.ty.is_ref() {
                 true => Op::new(Code::Keep, v.reg, mark, 0),
                 false => Op::new(Code::Release, mark, 0, 0),
             })?;
@@ -555,14 +661,76 @@ impl<'a, W: Watch> Gen<'a, W> {
         if v.ty == Ty::Never {
             return Ok(v.ty);
         }
+        let result = self.vars.len();
         if v.ty != Ty::Nil {
             let name = "result".into();
-            self.vars.push(Var { name, reg: v.reg, decl: None, now: v.ty, term: v.term });
+            self.bind(Var { name, reg: v.reg, decl: None, now: v.ty, term: v.term }, v.fields);
         }
         for e in &f.ensures {
             self.must(e.pos, e, "ensures")?;
         }
-        Ok(if v.ty == Ty::Nil { v.ty } else { self.vars[self.vars.len() - 1].now })
+        Ok(self.vars.get(result).map_or(v.ty, |r| r.now))
+    }
+
+    /// Adds a variable, and one more for each field if it is a struct.
+    fn bind(&mut self, var: Var, known: Vec<(Ty, Lin)>) {
+        let (ty, reg) = (var.now, var.reg);
+        self.vars.push(var);
+        for (now, term) in self.all_fields(ty, known) {
+            self.vars.push(Var { name: String::new(), reg, decl: None, now, term });
+        }
+    }
+
+    /// What is known about each field of a struct: nothing but the types if `known`
+    /// is empty.
+    fn all_fields(&mut self, ty: Ty, known: Vec<(Ty, Lin)>) -> Vec<(Ty, Lin)> {
+        let Ty::Struct { id, count: Count::One, .. } = ty else { return vec![] };
+        if !known.is_empty() {
+            return known;
+        }
+        let structs = self.structs;
+        structs[id as usize].fields.iter().map(|(_, f)| (field_type(*f), self.fresh_field(*f))).collect()
+    }
+
+    /// The unknown value of a field. Structs with many fields need many of them, and
+    /// facts take memory, so they come out of the same budget as proofs. Without
+    /// its facts a value is merely less known.
+    fn fresh_field(&mut self, f: Field) -> Lin {
+        if !matches!(f, Field::Array(..)) && !self.budget.spend(150) {
+            self.syms += 1;
+            return Lin::sym(self.syms);
+        }
+        let t = self.fresh(field_type(f));
+        if let Field::Text(most) = f {
+            self.facts.push(Fact::le(&t, &Lin::num(most as i128)));
+        }
+        t
+    }
+
+    /// Something may have written to the memory of variable `i`.
+    fn changed(&mut self, i: usize) {
+        let given = i < self.given;
+        let last = if given { self.given } else { i + 1 };
+        for j in if given { 0 } else { i }..last {
+            let Ty::Struct { id, count: Count::One, .. } = self.vars[j].now else { continue };
+            let structs = self.structs;
+            for (k, (_, f)) in structs[id as usize].fields.iter().enumerate() {
+                let term = self.fresh_field(*f);
+                let var = &mut self.vars[j + 1 + k];
+                (var.now, var.term) = (field_type(*f), term);
+            }
+        }
+    }
+
+    /// The variable that the prover follows under this name: a variable or a field
+    /// of one.
+    fn tracked(&self, e: &Expr) -> Option<usize> {
+        let Some((head, [x])) = e.form() else { return self.var(e.sym()?) };
+        let i = self.var(x.sym()?)?;
+        let Ty::Struct { id, count: Count::One, .. } = self.vars[i].now else { return None };
+        let name = head.strip_prefix("at:")?;
+        let k = self.structs[id as usize].fields.iter().position(|(n, _)| n == name)?;
+        Some(i + 1 + k)
     }
 
     /// A new unknown of the given type.
@@ -578,7 +746,9 @@ impl<'a, W: Watch> Gen<'a, W> {
             }
             Ty::Bool => self.facts.push(inside(&t, Range::new(0, 1))),
             Ty::Array { len: Some(n), .. } => return Lin::num(n as i128),
-            Ty::Array { len: None, .. } => self.facts.push(inside(&t, ANY_LEN)),
+            Ty::Array { len: None, .. } | Ty::Struct { count: Count::Any, .. } => self.facts.push(inside(&t, ANY_LEN)),
+            Ty::Struct { count: Count::One, .. } => return Lin::num(1),
+            Ty::Struct { count: Count::Exactly(n), .. } => return Lin::num(n as i128),
             Ty::Never | Ty::Nil => {}
         }
         t
@@ -764,8 +934,9 @@ impl<'a, W: Watch> Gen<'a, W> {
     /// Forgets facts about variables a loop body changes.
     fn forget(&mut self, body: &[Expr]) {
         for n in self.assigned_in(body) {
-            // Nothing was known about the elements of an array anyway.
-            if let Some(i) = self.var(n).filter(|&i| !self.vars[i].now.is_array()) {
+            if let Some(i) = self.var(n).filter(|&i| self.vars[i].now.is_ref()) {
+                self.changed(i);
+            } else if let Some(i) = self.var(n) {
                 let ty = self.vars[i].decl.unwrap_or(self.vars[i].now);
                 self.vars[i].now = ty;
                 self.vars[i].term = self.fresh(ty);
@@ -786,11 +957,11 @@ impl<'a, W: Watch> Gen<'a, W> {
     }
 
     fn nil(reg: u16) -> Val {
-        Val { ty: Ty::Nil, reg, term: Lin::default(), view: false }
+        Val { ty: Ty::Nil, reg, term: Lin::default(), view: false, fields: vec![] }
     }
 
     fn never(reg: u16) -> Val {
-        Val { ty: Ty::Never, reg, term: Lin::default(), view: false }
+        Val { ty: Ty::Never, reg, term: Lin::default(), view: false, fields: vec![] }
     }
 
     /// Compiles `e`. The value ends up in `dst` when given, otherwise in a
@@ -811,13 +982,13 @@ impl<'a, W: Watch> Gen<'a, W> {
                 let reg = self.dst(pos, dst)?;
                 self.load(pos, reg, *n)?;
                 let n = *n as i128;
-                return Ok(Val { ty: Ty::Int(Range::new(n, n)), reg, term: Lin::num(n), view: false });
+                return Ok(Val { ty: Ty::Int(Range::new(n, n)), reg, term: Lin::num(n), view: false, fields: vec![] });
             }
             Node::Sym(s) if s == "true" || s == "false" => {
                 let reg = self.dst(pos, dst)?;
                 let n = (s == "true") as i64;
                 self.load(pos, reg, n)?;
-                return Ok(Val { ty: Ty::Bool, reg, term: Lin::num(n as i128), view: false });
+                return Ok(Val { ty: Ty::Bool, reg, term: Lin::num(n as i128), view: false, fields: vec![] });
             }
             Node::Str(s) => return self.literal(pos, BYTE, s.bytes().map(i64::from), dst),
             Node::Sym(s) => {
@@ -826,7 +997,14 @@ impl<'a, W: Watch> Gen<'a, W> {
                 if let Some(d) = dst.filter(|d| *d != reg) {
                     self.emit(pos, Op::new(Code::Mov, d, reg, 0))?;
                 }
-                return Ok(Val { ty, reg: dst.unwrap_or(reg), term, view: ty.is_array() });
+                let fields = match ty {
+                    Ty::Struct { id, count: Count::One, .. } => {
+                        let n = self.structs[id as usize].fields.len();
+                        self.vars[i + 1..=i + n].iter().map(|v| (v.now, v.term.clone())).collect()
+                    }
+                    _ => vec![],
+                };
+                return Ok(Val { ty, reg: dst.unwrap_or(reg), term, view: ty.is_ref(), fields });
             }
             Node::List(_) => match e.form() {
                 Some(f) => f,
@@ -844,7 +1022,7 @@ impl<'a, W: Watch> Gen<'a, W> {
                 self.land(f);
                 self.load(pos, d, 0)?;
                 self.land(vec![end]);
-                Ok(Val { ty: Ty::Bool, reg: d, term: self.reify(fact), view: false })
+                Ok(Val { ty: Ty::Bool, reg: d, term: self.reify(fact), view: false, fields: vec![] })
             }
             "do" => self.body(pos, args, dst),
             "if" => self.if_(pos, args, dst),
@@ -864,6 +1042,10 @@ impl<'a, W: Watch> Gen<'a, W> {
             "invariant" => err(pos, "invariant must come first in the body of a loop"),
             "while" => self.while_(pos, args),
             "for" => self.for_(pos, args),
+            _ if head.starts_with("at:") => self.field(pos, &head[3..], args, dst),
+            _ if head.starts_with("struct") && (head == "struct" || head.contains(':')) => {
+                err(pos, "a struct is declared at the top level, not inside another form")
+            }
             _ if head.contains(':') => self.convert(pos, head, args, dst),
             _ => self.call(pos, head, args, dst),
         }
@@ -879,6 +1061,9 @@ impl<'a, W: Watch> Gen<'a, W> {
             Ty::Never => Ok((None, v.reg, v.term)),
             t @ Ty::Array { .. } => {
                 err(e.pos, format!("expected an integer, found an array, {t}: take an element with (at {e} i) or its length with (len {e})"))
+            }
+            t @ Ty::Struct { count: Count::One, .. } => {
+                err(e.pos, format!("expected an integer, found a struct, {t}: take a field with (at:FIELD {e})"))
             }
             t => err(e.pos, format!("expected an integer, found {t}")),
         }
@@ -1037,7 +1222,7 @@ impl<'a, W: Watch> Gen<'a, W> {
             })?;
             ra = d;
         }
-        Ok(Val { ty: acc.map_or(Ty::Never, Ty::Int), reg: ra, term, view: false })
+        Ok(Val { ty: acc.map_or(Ty::Never, Ty::Int), reg: ra, term, view: false, fields: vec![] })
     }
 
     /// Compiles both sides of a comparison. Returns what to compare, with > and
@@ -1049,14 +1234,14 @@ impl<'a, W: Watch> Gen<'a, W> {
         let Val { ty: tb, reg: rb, term: xb, .. } = self.expr(b, None)?;
         let ordered = !matches!(op, "=" | "!=");
         for (t, e) in [(ta, a), (tb, b)] {
-            if t == Ty::Nil || (ordered && (t == Ty::Bool || t.is_array())) {
+            if t == Ty::Nil || (ordered && (t == Ty::Bool || t.is_ref())) {
                 return err(e.pos, format!("{op} cannot compare {t}"));
             }
         }
         if ta.hull(tb).is_none() {
             return err(pos, format!("{op} cannot compare {ta} with {tb}"));
         }
-        if ta.is_array() && tb.is_array() {
+        if ta.is_ref() && tb.is_ref() {
             if self.ghostly {
                 return err(pos, INSIDE);
             }
@@ -1099,7 +1284,7 @@ impl<'a, W: Watch> Gen<'a, W> {
             _ => Code::Ne,
         };
         self.emit(pos, Op::new(code, d, a, b))?;
-        Ok(Val { ty: Ty::Bool, reg: d, term: self.reify(fact), view: false })
+        Ok(Val { ty: Ty::Bool, reg: d, term: self.reify(fact), view: false, fields: vec![] })
     }
 
     /// Compiles a condition that jumps when it equals `when` and falls
@@ -1218,7 +1403,7 @@ impl<'a, W: Watch> Gen<'a, W> {
         };
         let (Some(x2), Some(y2)) = (x2, y2) else { return false };
         for (e, r) in [(a, x2), (b, y2)] {
-            if let Some(i) = e.sym().and_then(|s| self.var(s)) {
+            if let Some(i) = self.tracked(e) {
                 self.vars[i].now = Ty::Int(r);
             }
         }
@@ -1229,11 +1414,10 @@ impl<'a, W: Watch> Gen<'a, W> {
     fn known(&self, e: &Expr) -> Option<Range> {
         match &e.node {
             Node::Int(n) => Some(Range::new(*n as i128, *n as i128)),
-            Node::Sym(s) => match self.vars[self.var(s)?].now {
+            _ => match self.vars[self.tracked(e)?].now {
                 Ty::Int(r) => Some(r),
                 _ => None,
             },
-            Node::Str(_) | Node::List(_) => None,
         }
     }
 
@@ -1307,7 +1491,9 @@ impl<'a, W: Watch> Gen<'a, W> {
             let Some(ty) = a.ty.hull(b.ty) else {
                 return err(pos, format!("branches have different types: {} and {}", a.ty, b.ty));
             };
-            Val { ty, reg: d, term: either(self, &a.term, &b.term), view: a.view || b.view }
+            let both = a.fields.iter().zip(&b.fields);
+            let fields = both.map(|((ta, x), (tb, y))| (ta.hull(*tb).unwrap_or(*ta), either(self, x, y))).collect();
+            Val { ty, reg: d, term: either(self, &a.term, &b.term), view: a.view || b.view, fields }
         };
         self.facts.push(Fact::Or(vec![Fact::And(fa), Fact::And(fb)]));
         Ok(v)
@@ -1328,16 +1514,22 @@ impl<'a, W: Watch> Gen<'a, W> {
         for pair in binds.as_chunks::<2>().0 {
             let [target, init] = pair;
             let (name, decl) = match target.sym() {
-                Some(s) if s.contains(':') => param(target).map(|(n, t)| (n, Some(t)))?,
+                Some(s) if s.contains(':') => param(self.structs, target).map(|(n, t)| (n, Some(t)))?,
                 Some(s) => (check_name(target.pos, s)?, None),
                 None => return err(target.pos, "expected a name"),
             };
             let reg = self.alloc(pos)?;
-            if let Some(ty @ Ty::Array { of, len }) = decl {
-                self.make_array(target.pos, reg, (of, len), init, &name)?;
+            if let Some(ty) = decl.filter(|t| t.is_ref()) {
+                let known = match ty {
+                    Ty::Array { of, len } => {
+                        self.make_array(target.pos, reg, (of, len), init, &name)?;
+                        vec![]
+                    }
+                    _ => self.make_structs(target.pos, reg, ty, init, &name)?,
+                };
                 let term = self.fresh(ty);
                 self.watch.value(target.pos, decl, ty);
-                self.vars.push(Var { name, reg, decl, now: ty, term });
+                self.bind(Var { name, reg, decl, now: ty, term }, known);
                 continue;
             }
             let v = self.expr(init, Some(reg))?;
@@ -1350,10 +1542,10 @@ impl<'a, W: Watch> Gen<'a, W> {
             }
             let now = self.fits(init.pos, &v, decl.unwrap_or(v.ty), &name)?;
             self.watch.value(target.pos, decl, now);
-            self.vars.push(Var { name, reg, decl, now, term: v.term });
+            self.bind(Var { name, reg, decl, now, term: v.term }, v.fields);
         }
         let mut v = self.body(pos, body, Some(d))?;
-        if v.view && self.vars[scope..].iter().any(|x| x.decl.is_some_and(Ty::is_array)) {
+        if v.view && self.vars[scope..].iter().any(|x| x.decl.is_some_and(Ty::is_ref)) {
             self.copy(pos, d, v.ty)?;
             v.view = false;
         }
@@ -1363,14 +1555,17 @@ impl<'a, W: Watch> Gen<'a, W> {
     }
 
     fn changes_arrays<'e>(&self, es: impl IntoIterator<Item = &'e Expr>) -> bool {
-        let array = |n: &str| self.var(n).is_none_or(|i| self.vars[i].now.is_array());
+        let array = |n: &str| self.var(n).is_none_or(|i| self.vars[i].now.is_ref());
         self.assigned_in(es).into_iter().any(array)
     }
 
     /// Replaces the array in `reg` by a copy that nothing can change.
     fn copy(&mut self, pos: Pos, reg: u16, ty: Ty) -> Result<(), Error> {
-        let Ty::Array { of, .. } = ty else { return Ok(()) };
-        self.join(pos, reg, reg, of, 1)
+        match ty {
+            Ty::Array { of, .. } => self.join(pos, reg, reg, of, 1),
+            Ty::Struct { .. } => self.join(pos, reg, reg, SLOT, 1),
+            _ => Ok(()),
+        }
     }
 
     /// Puts `n` arrays, from register `first` on, together into a new one.
@@ -1402,7 +1597,7 @@ impl<'a, W: Watch> Gen<'a, W> {
         let reg = self.dst(pos, dst)?;
         self.load(pos, reg, array)?;
         let n = n as i128;
-        Ok(Val { ty: Ty::array(of, Some(n)), reg, term: Lin::num(n), view: false })
+        Ok(Val { ty: Ty::array(of, Some(n)), reg, term: Lin::num(n), view: false, fields: vec![] })
     }
 
     /// Checks that a value fits a type and returns what is then known of it.
@@ -1426,12 +1621,16 @@ impl<'a, W: Watch> Gen<'a, W> {
         err(pos, format!("{name} is {want}, but this value can be {ty}{hint}"))
     }
 
-    /// Compiles an array without giving a variable another register. None if the
-    /// code does not get that far.
-    fn array(&mut self, e: &Expr) -> Result<Option<(u16, Elem, Lin)>, Error> {
+    /// Compiles an array without giving a variable another register: where it is,
+    /// what one element is, how many there are. None if the code does not get that
+    /// far.
+    fn array(&mut self, e: &Expr) -> Result<Option<(Val, Ty)>, Error> {
         let v = self.expr(e, None)?;
         match v.ty {
-            Ty::Array { of, .. } => Ok(Some((v.reg, of, v.term))),
+            Ty::Array { of, .. } => Ok(Some((v, Ty::elem(of)))),
+            Ty::Struct { id, count, name } if count != Count::One => {
+                Ok(Some((v, Ty::Struct { id, count: Count::One, name })))
+            }
             Ty::Never => Ok(None),
             t => err(e.pos, format!("{e} is {t}, not an array")),
         }
@@ -1443,11 +1642,52 @@ impl<'a, W: Watch> Gen<'a, W> {
             return err(e.pos, format!("{why}, so it needs an array that has a name: (let (TYPE[n]:name ..) ..)"));
         };
         match self.var(name).map(|i| &self.vars[i]) {
-            Some(Var { decl: None, now, .. }) if now.is_array() => err(e.pos, format!(
+            Some(Var { decl: None, now, .. }) if now.is_ref() => err(e.pos, format!(
                 "{why}, but {name} is constant; declare it with a type in let to make it settable"
             )),
             _ => Ok(()),
         }
+    }
+
+    /// Structs that can be changed: copies of `init`. Returns what is known about
+    /// the fields of a single one.
+    fn make_structs(&mut self, pos: Pos, reg: u16, ty: Ty, init: &Expr, name: &str) -> Result<Vec<(Ty, Lin)>, Error> {
+        let Ty::Struct { id, count, name: st } = ty else { return Ok(vec![]) };
+        let v = self.expr(init, None)?;
+        let one = Ty::Struct { id, count: Count::One, name: st };
+        let n = match count {
+            Count::One => 1,
+            Count::Exactly(n) => n,
+            Count::Any => return err(pos, format!("how long is {name}? Write the length, for example {one}[10]:{name}")),
+        };
+        if v.ty != Ty::Never && !v.ty.within(one) {
+            if count == Count::One || !v.ty.within(Ty::Struct { id, count: Count::Any, name: st }) {
+                return err(init.pos, format!("{name} is {ty}, but this value is {}", v.ty));
+            }
+            self.same_length(init.pos, name, n, &v.term, "this array")?;
+        }
+        let size = self.structs[id as usize].slots() * n as usize;
+        self.storage(pos, reg, SLOT, size, name)?;
+        self.emit(pos, Op::new(Code::Copy, reg, v.reg, 0))?;
+        Ok(v.fields)
+    }
+
+    /// Registers for `len` elements right after `reg`, which gets the reference.
+    fn storage(&mut self, pos: Pos, reg: u16, of: Elem, len: usize, name: &str) -> Result<(), Error> {
+        let layout = ArrayRef::layout(of, len as u32);
+        let end = reg as usize + 1 + layout.slots();
+        let Some(end) = u16::try_from(end).ok().filter(|&n| n < u16::MAX) else {
+            return err(pos, format!(
+                "{name} is too big: it takes {} bytes, and all variables of a function together \
+                 can take 524 280",
+                layout.slots() * 8
+            ));
+        };
+        let c = self.constant(pos, layout.0)?;
+        self.emit(pos, Op::new(Code::Array, reg, reg + 1, c))?;
+        self.next = end;
+        self.nregs = self.nregs.max(end);
+        Ok(())
     }
 
     /// Makes an array that can be changed: with every element equal to `init`, or
@@ -1471,20 +1711,8 @@ impl<'a, W: Watch> Gen<'a, W> {
             }
             _ => drop(self.fits(init.pos, &v, Ty::elem(of), &format!("an element of {name}"))?),
         }
-        let layout = ArrayRef::layout(of, len);
-        let end = reg as usize + 1 + layout.slots();
-        let Some(end) = u16::try_from(end).ok().filter(|&n| n < u16::MAX) else {
-            return err(pos, format!(
-                "{name} is too big: it takes {} bytes, and all variables of a function together \
-                 can take 524 280",
-                layout.slots() * 8
-            ));
-        };
-        let c = self.constant(pos, layout.0)?;
-        self.emit(pos, Op::new(Code::Array, reg, reg + 1, c))?;
+        self.storage(pos, reg, of, len as usize, name)?;
         self.emit(pos, Op::new(if v.ty.is_array() { Code::Copy } else { Code::Fill }, reg, v.reg, 0))?;
-        self.next = end;
-        self.nregs = self.nregs.max(end);
         Ok(())
     }
 
@@ -1530,13 +1758,210 @@ impl<'a, W: Watch> Gen<'a, W> {
             return err(pos, INSIDE);
         }
         let mark = self.next;
-        let Some((from, of, len)) = self.array(array)? else { return Ok(Self::never(self.dst(pos, dst)?)) };
-        let (i, runs) = self.index(index, array, &len)?;
+        let Some((from, ty)) = self.array(array)? else { return Ok(Self::never(self.dst(pos, dst)?)) };
+        let (i, runs) = self.index(index, array, &from.term)?;
+        if let Ty::Struct { id, .. } = ty {
+            let d = self.pick(pos, dst, mark, from.reg, i, id)?;
+            let v = Val { ty, reg: d, term: Lin::num(1), view: from.view, fields: vec![] };
+            return Ok(if runs { v } else { Self::never(d) });
+        }
         self.next = mark;
         let d = self.dst(pos, dst)?;
-        self.emit(pos, Op::new(Code::Load, d, from, i))?;
-        let ty = Ty::elem(of);
-        Ok(if runs { Val { ty, reg: d, term: self.fresh(ty), view: false } } else { Self::never(d) })
+        self.emit(pos, Op::new(Code::Load, d, from.reg, i))?;
+        Ok(if runs { Val { ty, reg: d, term: self.fresh(ty), view: false, fields: vec![] } } else { Self::never(d) })
+    }
+
+    /// Refers to struct number `i` of an array.
+    fn pick(&mut self, pos: Pos, dst: Option<u16>, mark: u16, from: u16, i: u16, id: u16) -> Result<u16, Error> {
+        let size = self.structs[id as usize].slots() as i64;
+        let (first, last) = (self.alloc(pos)?, self.alloc(pos)?);
+        self.load(pos, last, size)?;
+        self.emit(pos, Op::new(Code::Mul, first, i, last))?;
+        self.emit(pos, Op::new(Code::Add, last, first, last))?;
+        self.next = mark;
+        let d = self.dst(pos, dst)?;
+        self.emit(pos, Op::new(Code::Slice, d, from, first))?;
+        Ok(d)
+    }
+
+    /// The struct that `e` is, and the number of field `name`.
+    fn field_of(&mut self, e: &Expr, name: &str) -> Result<Option<(Val, u16, usize)>, Error> {
+        let v = self.expr(e, None)?;
+        let (id, ty) = match v.ty {
+            Ty::Never => return Ok(None),
+            ty @ Ty::Struct { id, count: Count::One, .. } => (id, ty),
+            t @ Ty::Struct { .. } => return err(e.pos, format!("{e} is an array, {t}: take one struct with (at {e} i)")),
+            t => return err(e.pos, format!("{e} is {t}, not a struct")),
+        };
+        let fields = &self.structs[id as usize].fields;
+        let Some(k) = fields.iter().position(|(n, _)| n == name) else {
+            let all: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+            return err(e.pos, format!("{ty} has no field {name:?}, only {}", all.join(", ")));
+        };
+        Ok(Some((v, id, k)))
+    }
+
+    /// The constant that says where an array or a text lies in a struct.
+    fn inside_struct(&mut self, pos: Pos, id: u16, k: usize) -> Result<u16, Error> {
+        let st = &self.structs[id as usize];
+        let layout = match st.fields[k].1 {
+            Field::One(of) => ArrayRef::layout(of, 1),
+            Field::Array(of, n) => ArrayRef::layout(of, n),
+            Field::Text(most) => ArrayRef::layout(BYTE, most),
+        };
+        let place = layout.at(st.place(k)).0;
+        self.constant(pos, place)
+    }
+
+    /// `(at:field struct)`
+    fn field(&mut self, pos: Pos, name: &str, args: &[Expr], dst: Option<u16>) -> Result<Val, Error> {
+        let [x] = args else { return err(pos, format!("expected (at:{name} struct)")) };
+        self.no_assignment(args)?;
+        let mark = self.next;
+        let Some((v, id, k)) = self.field_of(x, name)? else { return Ok(Self::never(self.dst(pos, dst)?)) };
+        self.next = mark;
+        let d = self.dst(pos, dst)?;
+        let kind = self.structs[id as usize].fields[k].1;
+        let place = self.structs[id as usize].place(k) as u16;
+        match kind {
+            Field::One(_) => self.emit(pos, Op::new(Code::Get, d, v.reg, place))?,
+            Field::Array(..) => {
+                let c = self.inside_struct(pos, id, k)?;
+                self.emit(pos, Op::new(Code::Inner, d, v.reg, c))?
+            }
+            Field::Text(_) => {
+                let c = self.inside_struct(pos, id, k)?;
+                self.emit(pos, Op::new(Code::Text, d, v.reg, c))?
+            }
+        };
+        let (ty, term) = match v.fields.get(k) {
+            Some(known) => known.clone(),
+            None => (field_type(kind), self.fresh_field(kind)),
+        };
+        Ok(Val { ty, reg: d, term, view: v.view && ty.is_ref(), fields: vec![] })
+    }
+
+    /// Checks a value for a field and says what is then known of it.
+    fn fits_field(&self, x: &Expr, v: &Val, f: Field, name: &str) -> Result<(Ty, Lin), Error> {
+        let ty = match f {
+            Field::Text(most) => {
+                let text = Ty::array(BYTE, None);
+                if v.ty != Ty::Never && !v.ty.within(text) {
+                    return err(x.pos, format!("{name} is {f}, but this value is {}", v.ty));
+                }
+                let end = Lin::num(most as i128);
+                if v.ty != Ty::Never && !self.proves(&Fact::le(&v.term, &end), EFFORT) {
+                    let have = v.term.constant().map_or("may have more".into(), |n| format!("has {n}"));
+                    return err(x.pos, format!(
+                        "{name} has room for {most} bytes, but this text {have}. Test it first: (if (<= (len {x}) {most}) ..)"
+                    ));
+                }
+                text
+            }
+            Field::Array(of, n) => {
+                if v.ty == Ty::Never {
+                    return Ok((v.ty, v.term.clone()));
+                }
+                let Ty::Array { of: have, .. } = v.ty else {
+                    return err(x.pos, format!("{name} is {f}, but this value is {}", v.ty));
+                };
+                if !Ty::elem(have).within(Ty::elem(of)) {
+                    return err(x.pos, format!("{name} holds {}, but this array holds {}", Ty::elem(of), Ty::elem(have)));
+                }
+                self.same_length(x.pos, name, n, &v.term, "this array")?;
+                field_type(f)
+            }
+            Field::One(of) => self.fits(x.pos, v, Ty::elem(of), name)?,
+        };
+        Ok((ty, v.term.clone()))
+    }
+
+    /// `(type:name value ..)`: a struct from the values of its fields, in order.
+    fn record(&mut self, pos: Pos, ty: Ty, args: &[Expr], dst: Option<u16>) -> Result<Val, Error> {
+        let Ty::Struct { id, .. } = ty else { return err(pos, "expected a struct") };
+        let structs = self.structs;
+        let st = &structs[id as usize];
+        if args.len() != st.fields.len() {
+            let all: Vec<&str> = st.fields.iter().map(|(n, _)| n.as_str()).collect();
+            return err(pos, format!("{ty} has {} fields ({}), but {} values are given", all.len(), all.join(", "), args.len()));
+        }
+        // Built in registers, then moved to the arena.
+        let mark = self.next;
+        let reg = self.alloc(pos)?;
+        self.storage(pos, reg, SLOT, st.slots(), &st.name)?;
+        let (mut fields, mut dead) = (Vec::new(), false);
+        for (k, (x, (name, f))) in args.iter().zip(&st.fields).enumerate() {
+            let at = reg + 1 + st.place(k) as u16;
+            let free = self.next;
+            let v = self.expr(x, matches!(f, Field::One(_)).then_some(at))?;
+            fields.push(self.fits_field(x, &v, *f, &format!("{ty}:{name}"))?);
+            dead |= v.ty == Ty::Never;
+            if !matches!(f, Field::One(_)) {
+                // Bits that no element uses have to be the same in equal structs.
+                self.load(x.pos, at + f.slots() as u16 - 1, 0)?;
+                self.write_field(x.pos, reg, (id, k), v.reg)?;
+            }
+            self.next = free;
+        }
+        self.next = mark;
+        let d = self.dst(pos, dst)?;
+        self.join(pos, d, reg, SLOT, 1)?;
+        let v = Val { ty, reg: d, term: Lin::num(1), view: false, fields };
+        Ok(if dead { Self::never(d) } else { v })
+    }
+
+    /// Stores what is in `from` to field `k` of the struct in `to`.
+    fn write_field(&mut self, pos: Pos, to: u16, (id, k): (u16, usize), from: u16) -> Result<(), Error> {
+        let st = &self.structs[id as usize];
+        let place = st.place(k) as u16;
+        match st.fields[k].1 {
+            Field::One(_) => self.emit(pos, Op::new(Code::Put, to, place, from))?,
+            Field::Text(_) => {
+                let c = self.inside_struct(pos, id, k)?;
+                self.emit(pos, Op::new(Code::SetText, to, from, c))?
+            }
+            Field::Array(..) => {
+                let c = self.inside_struct(pos, id, k)?;
+                let r = self.alloc(pos)?;
+                self.emit(pos, Op::new(Code::Inner, r, to, c))?;
+                self.emit(pos, Op::new(Code::Copy, r, from, 0))?
+            }
+        };
+        Ok(())
+    }
+
+    /// `(set (at:field struct) value)`
+    fn set_field(&mut self, pos: Pos, name: &str, place: &[Expr], value: &Expr) -> Result<Val, Error> {
+        let [x] = place else { return err(pos, format!("expected (set (at:{name} struct) value)")) };
+        self.no_assignment(place)?;
+        self.no_assignment(std::slice::from_ref(value))?;
+        self.changeable(x, "set changes a field")?;
+        let mark = self.next;
+        let nothing = mark.min(self.nregs - 1);
+        let Some((st, id, k)) = self.field_of(x, name)? else { return Ok(Self::never(nothing)) };
+        let v = self.expr(value, None)?;
+        let kind = self.structs[id as usize].fields[k].1;
+        let known = self.fits_field(value, &v, kind, &format!("{}:{name}", st.ty))?;
+        self.write_field(pos, st.reg, (id, k), v.reg)?;
+        self.next = mark;
+        if v.ty == Ty::Never {
+            return Ok(Self::never(nothing));
+        }
+        // Other names may stand for the same memory; under this one the rest of the
+        // struct is still known.
+        let var = owner(x).and_then(|n| self.var(n));
+        let mine = x.sym().and_then(|n| self.var(n));
+        let rest = mine.map(|i| (i, self.vars[i + 1..=i + self.structs[id as usize].fields.len()].iter().map(|v| (v.now, v.term.clone())).collect::<Vec<_>>()));
+        if let Some(i) = var {
+            self.changed(i);
+        }
+        if let Some((i, mut fields)) = rest {
+            fields[k] = known;
+            for (j, (now, term)) in fields.into_iter().enumerate() {
+                (self.vars[i + 1 + j].now, self.vars[i + 1 + j].term) = (now, term);
+            }
+        }
+        Ok(Self::nil(nothing))
     }
 
     /// `(len array)`
@@ -1547,7 +1972,7 @@ impl<'a, W: Watch> Gen<'a, W> {
         let array = self.array(array)?;
         self.next = mark;
         let d = self.dst(pos, dst)?;
-        let Some((from, _, term)) = array else { return Ok(Self::never(d)) };
+        let Some((Val { reg: from, term, .. }, elem)) = array else { return Ok(Self::never(d)) };
         let range = match term.constant() {
             Some(n) => {
                 self.load(pos, d, n as i64)?;
@@ -1555,10 +1980,19 @@ impl<'a, W: Watch> Gen<'a, W> {
             }
             None => {
                 self.emit(pos, Op::new(Code::Len, d, from, 0))?;
+                if let Ty::Struct { id, .. } = elem {
+                    let size = self.structs[id as usize].slots() as i64;
+                    let free = self.next;
+                    self.next = free.max(d + 1);
+                    let r = self.alloc(pos)?;
+                    self.load(pos, r, size)?;
+                    self.emit(pos, Op::new(Code::Div, d, d, r))?;
+                    self.next = free;
+                }
                 ANY_LEN
             }
         };
-        Ok(Val { ty: Ty::Int(range), reg: d, term, view: false })
+        Ok(Val { ty: Ty::Int(range), reg: d, term, view: false, fields: vec![] })
     }
 
     /// `(slice array from to)`, `to` excluded. The same memory, not a copy.
@@ -1567,9 +2001,10 @@ impl<'a, W: Watch> Gen<'a, W> {
         self.no_assignment(args)?;
         let mark = self.next;
         let v = self.expr(array, None)?;
-        let of = match v.ty {
-            Ty::Array { of, .. } => Some(of),
-            Ty::Never => None,
+        let (of, size) = match v.ty {
+            Ty::Array { .. } => (Some(v.ty), 1),
+            Ty::Struct { id, count, .. } if count != Count::One => (Some(v.ty), self.structs[id as usize].slots() as i64),
+            Ty::Never => (None, 1),
             t => return err(array.pos, format!("{array} is {t}, not an array")),
         };
         let first = self.alloc(pos)?;
@@ -1599,14 +2034,30 @@ impl<'a, W: Watch> Gen<'a, W> {
                  {end}. Test it first: (if (<= {to} (len {array})) ..)"
             ));
         }
+        if size > 1 {
+            let free = std::mem::replace(&mut self.next, second + 1);
+            let r = self.alloc(pos)?;
+            self.load(pos, r, size)?;
+            self.emit(pos, Op::new(Code::Mul, first, first, r))?;
+            self.emit(pos, Op::new(Code::Mul, second, second, r))?;
+            self.next = free;
+        }
         self.emit(pos, Op::new(Code::Slice, d, v.reg, first))?;
-        let (ty, term) = self.length_known(of, b.plus(&a, -1));
-        Ok(Val { ty, reg: d, term, view: v.view })
+        let len = b.plus(&a, -1);
+        let (ty, term) = match of {
+            Ty::Struct { id, name, .. } => {
+                let known = len.as_ref().and_then(Lin::constant).and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0);
+                let ty = Ty::Struct { id, count: known.map_or(Count::Any, Count::Exactly), name };
+                self.length_known(ty, len)
+            }
+            Ty::Array { of, .. } => self.length_known(Ty::array(of, len.as_ref().and_then(Lin::constant)), len),
+            t => (t, a),
+        };
+        Ok(Val { ty, reg: d, term, view: v.view, fields: vec![] })
     }
 
-    /// The type and the length of an array that is `len` long.
-    fn length_known(&mut self, of: Elem, len: Option<Lin>) -> (Ty, Lin) {
-        let ty = Ty::array(of, len.as_ref().and_then(Lin::constant));
+    /// The length of an array that is `len` long, next to its type.
+    fn length_known(&mut self, ty: Ty, len: Option<Lin>) -> (Ty, Lin) {
         match len {
             Some(n) if n.constant().is_some() => (ty, n),
             _ => {
@@ -1622,14 +2073,26 @@ impl<'a, W: Watch> Gen<'a, W> {
         let [array, index] = place else { return err(pos, "expected (set (at array index) value)") };
         self.no_assignment(std::slice::from_ref(index))?;
         self.no_assignment(std::slice::from_ref(value))?;
-        let Some(name) = array.sym() else { return err(array.pos, "expected the name of an array") };
+        if owner(array).is_none() {
+            return err(array.pos, "expected the name of an array");
+        }
         self.changeable(array, "set changes an element")?;
         let mark = self.next;
-        let Some((to, of, len)) = self.array(array)? else { return Ok(Self::never(mark.min(self.nregs - 1))) };
-        let (i, runs) = self.index(index, array, &len)?;
+        let Some((to, elem)) = self.array(array)? else { return Ok(Self::never(mark.min(self.nregs - 1))) };
+        let (i, runs) = self.index(index, array, &to.term)?;
         let v = self.expr(value, None)?;
-        self.fits(value.pos, &v, Ty::elem(of), &format!("an element of {name}"))?;
-        self.emit(pos, Op::new(Code::Store, to, i, v.reg))?;
+        self.fits(value.pos, &v, elem, &format!("an element of {array}"))?;
+        if let Ty::Struct { id, .. } = elem {
+            let r = self.alloc(pos)?;
+            let free = self.next;
+            self.pick(pos, Some(r), free, to.reg, i, id)?;
+            self.emit(pos, Op::new(Code::Copy, r, v.reg, 0))?;
+        } else {
+            self.emit(pos, Op::new(Code::Store, to.reg, i, v.reg))?;
+        }
+        if let Some(i) = owner(array).and_then(|n| self.var(n)) {
+            self.changed(i);
+        }
         self.next = mark;
         let reg = mark.min(self.nregs - 1);
         Ok(if runs && v.ty != Ty::Never { Self::nil(reg) } else { Self::never(reg) })
@@ -1640,6 +2103,9 @@ impl<'a, W: Watch> Gen<'a, W> {
         if let Some(("at", place)) = target.form() {
             return self.set_element(target.pos, place, value);
         }
+        if let Some((head, place)) = target.form().filter(|(h, _)| h.starts_with("at:")) {
+            return self.set_field(target.pos, &head[3..], place, value);
+        }
         let Some(i) = target.sym().and_then(|s| self.var(s)) else {
             return err(target.pos, "set needs the name of a variable");
         };
@@ -1647,6 +2113,9 @@ impl<'a, W: Watch> Gen<'a, W> {
         let (reg, name) = (self.vars[i].reg, self.vars[i].name.clone());
         if self.vars[i].now.is_array() {
             return err(target.pos, format!("{name} is an array; set one element: (set (at {name} i) value)"));
+        }
+        if self.vars[i].now.is_ref() {
+            return err(target.pos, format!("{name} is a struct; set one field: (set (at:FIELD {name}) value)"));
         }
         let Some(decl) = self.vars[i].decl else {
             return err(
@@ -1790,7 +2259,7 @@ impl<'a, W: Watch> Gen<'a, W> {
         if ty == "array" {
             return err(pos, "an array of what? Write the type of its elements: (type:uint8[] 2 3 5 7)");
         }
-        let want = Ty::parse(ty).or_else(|m| err(pos, m))?;
+        let want = parse_type(self.structs, ty).or_else(|m| err(pos, m))?;
         self.no_assignment(args)?;
         match want {
             _ if ty == "str" => self.text(pos, args, dst),
@@ -1800,6 +2269,8 @@ impl<'a, W: Watch> Gen<'a, W> {
                 }
                 self.list(pos, of, args, dst)
             }
+            Ty::Struct { count: Count::One, .. } => self.record(pos, want, args, dst),
+            Ty::Struct { .. } => self.list_of_structs(pos, want, args, dst),
             Ty::Nil => err(pos, "there are no values of type nil"),
             _ => {
                 let [x] = args else { return err(pos, format!("type:{ty} needs one operand")) };
@@ -1808,6 +2279,37 @@ impl<'a, W: Watch> Gen<'a, W> {
                 Ok(Val { ty, ..v })
             }
         }
+    }
+
+    /// An array of the given structs.
+    fn list_of_structs(&mut self, pos: Pos, ty: Ty, args: &[Expr], dst: Option<u16>) -> Result<Val, Error> {
+        let Ty::Struct { id, count, name } = ty else { return err(pos, "expected structs") };
+        if let Count::Exactly(n) = count {
+            if n as usize != args.len() {
+                return err(pos, format!("{ty} has {n} elements, but {} are given", args.len()));
+            }
+        }
+        let n = args.len() as u32;
+        let known = if n == 0 { Count::Any } else { Count::Exactly(n) };
+        let ty = Ty::Struct { id, count: known, name };
+        if args.is_empty() {
+            let v = self.literal(pos, SLOT, [].into_iter(), dst)?;
+            return Ok(Val { ty, ..v });
+        }
+        let mark = self.next;
+        let mut dead = false;
+        for x in args {
+            let r = self.alloc(pos)?;
+            let v = self.expr(x, Some(r))?;
+            self.next = r + 1;
+            self.fits(x.pos, &v, Ty::Struct { id, count: Count::One, name }, "an element")?;
+            dead |= v.ty == Ty::Never;
+        }
+        self.next = mark;
+        let d = self.dst(pos, dst)?;
+        self.join(pos, d, mark, SLOT, n)?;
+        let v = Val { ty, reg: d, term: Lin::num(n as i128), view: false, fields: vec![] };
+        Ok(if dead { Self::never(d) } else { v })
     }
 
     /// An array of the given elements.
@@ -1836,7 +2338,7 @@ impl<'a, W: Watch> Gen<'a, W> {
         self.emit(pos, Op::new(Code::Pack, d, mark, c))?;
         self.grows = true;
         let n = args.len() as i128;
-        let v = Val { ty: Ty::array(of, Some(n)), reg: d, term: Lin::num(n), view: false };
+        let v = Val { ty: Ty::array(of, Some(n)), reg: d, term: Lin::num(n), view: false, fields: vec![] };
         Ok(if dead { Self::never(d) } else { v })
     }
 
@@ -1877,8 +2379,8 @@ impl<'a, W: Watch> Gen<'a, W> {
         self.join(pos, d, mark, BYTE, args.len() as u32)?;
         // Longer than any array can be: the VM stops there.
         let len = len.filter(|n| n.constant().is_none_or(|n| n <= ANY_LEN.hi));
-        let (ty, term) = self.length_known(BYTE, len);
-        Ok(if dead { Self::never(d) } else { Val { ty, reg: d, term, view: false } })
+        let (ty, term) = self.length_known(Ty::array(BYTE, len.as_ref().and_then(Lin::constant)), len);
+        Ok(if dead { Self::never(d) } else { Val { ty, reg: d, term, view: false, fields: vec![] } })
     }
 
     /// `(wrap:intN x)`, `(clamp:TYPE x)`, `(check:TYPE x)`
@@ -1945,15 +2447,40 @@ impl<'a, W: Watch> Gen<'a, W> {
             self.facts.push(Fact::Or(vec![same(&x), Fact::And(below), Fact::And(above)]));
             x
         };
-        Ok(Val { ty: Ty::Int(now), reg: d, term, view: false })
+        Ok(Val { ty: Ty::Int(now), reg: d, term, view: false, fields: vec![] })
     }
 
     /// Passes an array to parameter `p` of `f`. Returns its length, or None if the
     /// code does not get that far.
     fn pass_array(
-        &mut self, x: &Expr, to: u16, want: (Elem, Option<u32>), written: bool, (f, p): (&str, &str),
-    ) -> Result<Option<Lin>, Error> {
+        &mut self, x: &Expr, to: u16, want: Ty, written: bool, (f, p): (&str, &str),
+    ) -> Result<Option<Val>, Error> {
         let v = self.expr(x, Some(to))?;
+        let want = match want {
+            Ty::Array { of, len } => (of, len),
+            _ => {
+                if v.ty == Ty::Never {
+                    return Ok(None);
+                }
+                let (Ty::Struct { id, count, .. }, Ty::Struct { id: have, .. }) = (want, v.ty) else {
+                    return err(x.pos, format!("{p} is {want}, but this value is {}", v.ty));
+                };
+                let known = match count {
+                    Count::Exactly(n) if id == have && !v.ty.within(want) && !matches!(v.ty, Ty::Struct { count: Count::One, .. }) => {
+                        self.same_length(x.pos, p, n, &v.term, &x.to_string())?;
+                        true
+                    }
+                    _ => v.ty.within(want),
+                };
+                if !known {
+                    return err(x.pos, format!("{p} is {want}, but this value is {}", v.ty));
+                }
+                if written {
+                    self.changeable(x, &format!("{f} changes {p}"))?;
+                }
+                return Ok(Some(v));
+            }
+        };
         let of = match v.ty {
             Ty::Array { of, .. } => of,
             Ty::Never => return Ok(None),
@@ -1977,7 +2504,7 @@ impl<'a, W: Watch> Gen<'a, W> {
         if let Some(n) = want.1 {
             self.same_length(x.pos, p, n, &v.term, &x.to_string())?;
         }
-        Ok(Some(v.term))
+        Ok(Some(v))
     }
 
     fn call(
@@ -2002,14 +2529,20 @@ impl<'a, W: Watch> Gen<'a, W> {
         let base = self.alloc(pos)?;
         let mut dead = false;
         let mut env = Vec::new();
+        // Arguments that are references: number, place in `env`.
+        let mut places = Vec::new();
         for (k, (x, (p, want))) in args.iter().zip(&f.params).enumerate() {
             let r = if k == 0 { base } else { self.alloc(pos)? };
-            if let Ty::Array { of, len } = *want {
-                let term = self.pass_array(x, r, (of, len), self.changes(name, k), (name, p))?;
+            if want.is_ref() {
+                let v = self.pass_array(x, r, *want, self.changes(name, k), (name, p))?;
                 self.next = r + 1;
-                dead |= term.is_none();
-                let term = term.unwrap_or_default();
+                dead |= v.is_none();
+                let (term, fields) = v.map_or((Lin::default(), vec![]), |v| (v.term, v.fields));
+                places.push((k, env.len()));
                 env.push(Var { name: p.clone(), reg: r, decl: None, now: *want, term });
+                for (now, term) in self.all_fields(*want, fields) {
+                    env.push(Var { name: String::new(), reg: r, decl: None, now, term });
+                }
                 continue;
             }
             let v = self.expr(x, Some(r))?;
@@ -2032,24 +2565,51 @@ impl<'a, W: Watch> Gen<'a, W> {
         for e in &f.requires {
             self.must(pos, e, &format!("{name} requires"))?;
         }
+        // From here on `env` is what the callee leaves behind. A struct that it has
+        // changed under one name has changed under all of them.
+        let owners: Vec<Option<usize>> = places.iter().map(|&(k, _)| {
+            let name = owner(&args[k])?;
+            vars.iter().rposition(|v| v.name == name)
+        }).collect();
+        let hit: Vec<Option<usize>> = places.iter().zip(&owners).filter(|((k, _), _)| self.changes(name, *k)).map(|(_, o)| *o).collect();
+        let shared = |o: &Option<usize>| hit.iter().any(|h| h == o || matches!((h, o), (Some(a), Some(b)) if *a < self.given && *b < self.given));
+        let touched: Vec<bool> = owners.iter().map(shared).collect();
+        for (&(_, at), _) in places.iter().zip(&touched).filter(|(_, t)| **t) {
+            for (j, (now, term)) in self.all_fields(self.vars[at].now, vec![]).into_iter().enumerate() {
+                (self.vars[at + 1 + j].now, self.vars[at + 1 + j].term) = (now, term);
+            }
+        }
         let ret = f.ret.get();
-        self.grows |= ret.is_array();
+        self.grows |= ret.is_ref();
         if ret == Ty::Never {
             self.vars = vars;
             return Ok(Self::never(d));
         }
-        let mut v = Val { ty: ret, reg: d, term: self.fresh(ret), view: false };
+        let mut v = Val { ty: ret, reg: d, term: self.fresh(ret), view: false, fields: vec![] };
+        let result = self.vars.len();
         if v.ty != Ty::Nil {
             let var = Var { name: "result".into(), reg: d, decl: None, now: v.ty, term: v.term.clone() };
-            self.vars.push(var);
+            self.bind(var, vec![]);
         }
         for e in &f.ensures {
             self.assume(e)?;
         }
         if v.ty != Ty::Nil {
-            v.ty = self.vars[self.vars.len() - 1].now;
+            v.ty = self.vars[result].now;
+            v.fields = self.vars[result + 1..].iter().map(|f| (f.now, f.term.clone())).collect();
         }
-        self.vars = vars;
+        let env = std::mem::replace(&mut self.vars, vars);
+        for ((&(k, at), o), _) in places.iter().zip(&owners).zip(&touched).filter(|(_, t)| **t) {
+            let Some(i) = *o else { continue };
+            self.changed(i);
+            // Passed whole, so what the callee ensures about it is known here.
+            if args[k].sym().is_some() {
+                let n = self.all_fields(env[at].now, vec![]).len();
+                for j in 1..=n {
+                    (self.vars[i + j].now, self.vars[i + j].term) = (env[at + j].now, env[at + j].term.clone());
+                }
+            }
+        }
         Ok(v)
     }
 }

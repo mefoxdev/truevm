@@ -140,6 +140,14 @@ fn running_code() {
     let long = run("(fn:f str:a a)", "f", vec![vec![1i64; 5000].into()]).1;
     assert_eq!(long["value"].list().last().unwrap().str(), Some("and 3000 more"));
 
+    let hit = "(struct:p str[..8]:name int[0..9]:hp bool[2]:b) (fn:hit p:x p[]:all (set (at:hp x) 1) (if (> (len all) 0) (at all 0) x))";
+    let fox = map! { "hp": 5i64, "name": "Лис", "b": vec![true, false] };
+    let (_, data, failed) = run(hit, "hit", vec![fox.clone(), vec![fox.clone()].into()]);
+    assert_eq!((data["value"].to_string().as_str(), data["type"].str(), failed), (r#"{"name":"Лис","hp":5,"b":[true,false]}"#, Some("p"), false));
+    assert_eq!(data["arguments_after"][0]["hp"].int(), Some(1));
+    let (text, _, failed) = run(hit, "hit", vec![map! { "hp": 5i64 }, Json::List(vec![])]);
+    assert!(failed && text.contains("argument 1: p:name must be str[..8], but it is null"), "{text}");
+
     // Everything that goes wrong is explained to the model.
     for (code, function, arguments, why) in [
         ("(fn:f (while true 1))", "f", vec![], "stopped: out of fuel\n  кончилось топливо"),

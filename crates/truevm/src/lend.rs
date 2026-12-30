@@ -9,6 +9,7 @@
 
 use crate::bytecode::{ArrayRef, Elem};
 use crate::interp::Trap;
+use crate::record::{Count, Struct, SLOT};
 
 /// An argument for `Instance::call_with`. Made with `into()` from an `i64` or a
 /// mutable slice, array or `Vec` of integers or bools.
@@ -124,6 +125,22 @@ impl<'a> View<'a> {
             }
         }
         Ok(view)
+    }
+    /// The slots of structs, see `Struct::unpack`.
+    pub(crate) fn structs(r: i64, st: &Struct, count: Count, stack: &'a [i64]) -> Result<View<'a>, Trap> {
+        let array = ArrayRef(r);
+        let bad = |value| Trap::OutOfRange { value };
+        let slots = &stack[array.numbers(stack).ok_or(bad(array.len()))?];
+        let right = match count {
+            Count::One => slots.len() == st.slots(),
+            Count::Exactly(n) => slots.len() == st.slots() * n as usize,
+            Count::Any => slots.len().is_multiple_of(st.slots()),
+        };
+        if !right {
+            return Err(bad(array.len()));
+        }
+        slots.chunks_exact(st.slots()).try_for_each(|one| st.check(&mut one.to_vec())).map_err(bad)?;
+        Ok(View { array, of: SLOT, stack })
     }
     /// A view of numbers the host already has.
     pub(crate) fn of_slots(of: Elem, slots: &'a [i64]) -> View<'a> {

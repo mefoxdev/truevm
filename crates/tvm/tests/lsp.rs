@@ -205,6 +205,31 @@ fn an_editor_gets_answers() {
 }
 
 #[test]
+fn structs_are_known_to_the_editor() {
+    let s = "; Игрок.\n(struct:player str[..8]:name int[0..100]:hp)\n(fn:f player:p (type:str (at:name p) (at:hp p)))\n(fn:g (f (type:player \"a\" 5)))";
+    let mut e = Editor::open(s);
+    assert_eq!(e.mistakes(), []);
+    let mut hover = |what, skip| e.at("hover", place(s, what, 0, skip))["contents"]["value"].str().unwrap_or("").to_string();
+    let field = hover("at:hp", 4);
+    assert!(field.contains("int[0..100]:hp") && field.contains("поле player") && field.contains("значение: `int8 [0..100]`"), "{field}");
+    assert!(hover("type:player", 6).contains("(struct:player str[..8]:name int[0..100]:hp)\n```\nИгрок."));
+    assert!(hover("player:p", 7).contains("player:p"));
+    let mut goes = |what, skip| point(&e.at("definition", place(s, what, 0, skip))["range"]["start"]);
+    assert_eq!(goes("at:hp", 4), place(s, "hp)", 0, 0));
+    assert_eq!(goes("type:player", 6), place(s, "player str", 0, 0));
+    let names: Vec<_> = e.at("documentSymbol", (0, 0)).list().iter().map(|x| (x["name"].to_string(), x["kind"].int().unwrap())).collect();
+    assert_eq!(names, [("\"player\"".to_string(), 23), ("\"f\"".into(), 12), ("\"g\"".into(), 12)]);
+    let now = format!("{s}\n(at:");
+    e.change(&now);
+    let list = e.at("completion", (4, 4));
+    let labels: Vec<_> = list.list().iter().map(|c| (c["label"].str().unwrap(), c["detail"].str().unwrap())).collect();
+    assert_eq!(labels, [("name", "str[..8]"), ("hp", "int[0..100]")]);
+    e.change(&format!("{s}\n(type:"));
+    assert_eq!(e.at("completion", (4, 6))[0]["label"].str(), Some("player"));
+    e.stop();
+}
+
+#[test]
 fn mistakes_have_a_place_a_reason_and_a_repair() {
     // Text, what is underlined, a part of the message, and what the first repair gives.
     let cases = [

@@ -189,6 +189,77 @@ def show(user, args, nargs, result):
 Скрипт не обязан присылать правильный UTF-8. Go и C отдают байты как есть, `text()` в Rust ставит `�`
 на место испорченных.
 
+## Структуры
+
+[Структура](structs.md) передаётся так же, как массив: скрипт работает с копией, а при любой остановке у
+хоста ничего не меняется. На границе она выглядит как обычная структура C:
+
+<!-- file: examples/embed/player.c -->
+```c
+/* (struct:player str[..16]:name int[0..100]:hp uint16:coins)
+ * Every number is an int64_t. A text is its length and room for the longest one,
+ * rounded up to 8 bytes. */
+typedef struct Player {
+    int64_t name_len;
+    char name[16];
+    int64_t hp;
+    int64_t coins;
+} Player;
+```
+
+<!-- file: examples/embed/player.c -->
+```c
+static TvmArg players(Player *p, size_t n) {
+    return (TvmArg){.kind = TVM_INT64_ARRAY, .data = p, .len = n * sizeof *p / 8};
+}
+```
+
+В Go такую же структуру принимает `Structs`, одну или сразу несколько:
+
+<!-- file: bindings/go/examples/player/main.go -->
+```go
+type Player struct {
+	NameLen int64
+	Name    [16]byte
+	HP      int64
+	Coins   int64
+}
+```
+
+<!-- file: bindings/go/examples/player/main.go -->
+```go
+		if _, err := vm.CallWith("hit", truevm.Structs(team[:1]), truevm.Int(30)); err != nil {
+```
+
+Структуры, полученные от скрипта, в Go достаёт `truevm.StructsOf`. В Rust их собирает и разбирает
+`truevm::Struct`:
+
+<!-- file: crates/truelisp/examples/player.rs -->
+```rust
+    // A struct crosses the border as int64 slots; `Struct` packs and unpacks them.
+    let player = Struct::parse(PLAYER)?;
+```
+
+Если функция хоста принимает структуру, после её сигнатуры пишут объявление, в точности как в скрипте:
+
+<!-- file: bindings/go/examples/player/main.go -->
+```go
+const playerType = "(struct:player str[..16]:name int[0..100]:hp uint16:coins)"
+```
+
+<!-- file: bindings/go/examples/player/main.go -->
+```go
+		"nil:save player:p " + playerType: func(args []truevm.Value) (int64, error) {
+```
+
+Если поля отличаются, скрипт не запустится. При вызове скрипта TrueVM проверяет размер структуры и
+каждое поле, но имён полей от хоста не видит. Сверить их можно по `Exports`: там к сигнатуре тоже
+приписаны объявления.
+
+Пример на четырёх языках: `examples/embed/player.*`, `crates/truelisp/examples/player.rs` и
+`bindings/go/examples/player`. Такая раскладка верна для процессоров с порядком байтов little-endian, то
+есть почти для всех.
+
 ## Скрипт работает с копией
 
 1. TrueVM проверяет аргументы и копирует массив в стек экземпляра.

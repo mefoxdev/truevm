@@ -11,8 +11,9 @@
 //!
 //! These functions stay out of the interpreter's loop, which is slower when large.
 
-use crate::bytecode::{ArrayRef, Elem};
+use crate::bytecode::ArrayRef;
 use crate::interp::Trap;
+use crate::record::BYTE;
 
 pub(crate) struct Arena {
     /// The arena is everything from here to the end of the stack.
@@ -23,7 +24,6 @@ pub(crate) struct Arena {
 
 type Made = Result<ArrayRef, Trap>;
 
-const BYTE: Elem = Elem::Int { lo: 0, hi: 255 };
 
 impl Arena {
     pub fn new(stack: &[i64]) -> Arena {
@@ -126,18 +126,45 @@ fn copy(
     Ok(())
 }
 
-/// Copies an array over another one of the same length. Bytecode may only write
-/// to the slots between `floor` and `top`.
+/// Fills an array with copies of another one that fits a whole number of times.
+/// Bytecode may only write to the slots between `floor` and `top`.
 #[inline(never)]
 pub(crate) fn assign(stack: &mut [i64], from: ArrayRef, to: ArrayRef, floor: usize, top: usize) -> Result<(), Trap> {
-    if from.len() != to.len() {
+    if from.len() != to.len() && (from.len() == 0 || to.len() % from.len() != 0) {
         return Err(Trap::OutOfRange { value: from.len() });
     }
-    for i in 0..from.len() {
-        let v = from.load(stack, i).ok_or(Trap::OutOfRange { value: i })?;
+    for i in 0..to.len() {
+        let v = from.load(stack, i % from.len()).ok_or(Trap::OutOfRange { value: i })?;
         to.store(&mut stack[floor..top], floor, i, v).ok_or(Trap::OutOfRange { value: i })?;
     }
     Ok(())
+}
+
+/// The text in a field of a struct.
+pub(crate) fn text(stack: &[i64], of: ArrayRef, field: ArrayRef) -> Option<ArrayRef> {
+    let room = of.inner(field, 1)?;
+    let n = of.load(stack, field.first() as i64)?;
+    room.resized(n).filter(|_| n <= field.len()).map(|t| t.moved(room))
+}
+
+/// Writes a text into a field, with zeros after its end.
+#[inline(never)]
+pub(crate) fn set_text(
+    stack: &mut [i64], to: ArrayRef, field: ArrayRef, text: ArrayRef, floor: usize, top: usize,
+) -> Result<(), Trap> {
+    let bad = Trap::OutOfRange { value: text.len() };
+    let Some(room) = to.inner(field, 1).filter(|_| text.len() <= field.len()) else { return Err(bad) };
+    // The text may be a part of the old one, which then starts no earlier.
+    for i in 0..text.len() {
+        let v = text.load(stack, i).ok_or(Trap::OutOfRange { value: i })?;
+        room.store(&mut stack[floor..top], floor, i, v).ok_or(Trap::OutOfRange { value: i })?;
+    }
+    let all = room.resized(room.slots() as i64 * 8).map_or(room, |a| a.moved(room));
+    for i in text.len()..all.len() {
+        all.store(&mut stack[floor..top], floor, i, 0).ok_or(Trap::OutOfRange { value: i })?;
+    }
+    let n = text.len();
+    to.store(&mut stack[floor..top], floor, field.first() as i64, n).ok_or(bad)
 }
 
 /// Whether two arrays are equal, and how many elements it took to find out. Looks

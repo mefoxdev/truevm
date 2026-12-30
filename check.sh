@@ -40,5 +40,6 @@ same() { # same NAME: one example in four languages must print the same
 }
 same poison
 same message
+same player
 wait
 test ! -e "$out/failed"

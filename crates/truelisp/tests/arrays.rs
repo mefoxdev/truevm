@@ -258,7 +258,7 @@ fn arrays_obey_the_limits() {
     assert_eq!(v.call("deep", &[1]), Err(Trap::StackOverflow));
     assert_eq!(v.call("huge", &[]), Err(Trap::StackOverflow));
     // The host has no way to name an array, and a number must not pass for one.
-    assert_eq!(v.call("first", &[0]), Err(Trap::WrongArg { position: 1, expected: "uint8[1]".parse().unwrap(), got: None }));
+    assert_eq!(v.call("first", &[0]), Err(Trap::WrongArg { position: 1, expected: "uint8[1]".into(), got: None }));
     assert_eq!(v.call("small", &[]), Ok(1));
 }
 
@@ -277,7 +277,7 @@ fn a_new_array_is_clean() {
 fn hand_made_bytecode_stays_in_its_stack() {
     let bytes = ArrayRef::layout(Elem::Int { lo: 0, hi: 255 }, 16).0;
     let link = |consts: Vec<i64>, nregs, code: Vec<Op>| {
-        let sig = Sig { name: "f".into(), params: vec![Type::Int { lo: i64::MIN, hi: i64::MAX }; 2], ret: Type::Nil };
+        let sig = Sig { name: "f".into(), params: vec![Type::Int { lo: i64::MIN, hi: i64::MAX }; 2], ret: Type::Nil, structs: vec![] };
         let m = Module { consts, funcs: vec![Func { sig, nregs, guard: None, code }], ..Module::default() };
         Instance::new(m, Host::new(), Limits { stack: 64, ..Limits::default() })
     };
@@ -320,7 +320,7 @@ fn hand_made_bytecode_stays_in_its_stack() {
     }
     // Signatures the VM does not support.
     let array = Type::Array { of: Elem::Bool, len: Some(2) };
-    let sig = |params, ret| Sig { name: "g".into(), params, ret };
+    let sig = |params, ret| Sig { name: "g".into(), params, ret, structs: vec![] };
     let m = Module { hosts: vec![sig(vec![], array)], ..Module::default() };
     assert!(matches!(Instance::new(m, Host::new(), Limits::default()), Err(LinkError::Verify(_))));
     for op in [Op::new(Code::Pack, 0, 4, 1), Op::new(Code::Join, 0, 4, 1), Op::new(Code::Join, 0, 0, 2), Op::new(Code::Slice, 0, 0, 4), Op::new(Code::Keep, 0, 5, 0)] {

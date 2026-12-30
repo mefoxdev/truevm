@@ -47,6 +47,10 @@ pub enum Def {
     Var(usize),
     /// The whole form `(fn:name ..)` or `(extern type:name ..)`.
     Fn(usize),
+    /// The whole form `(struct:name ..)`.
+    Struct(usize),
+    /// The `type:name` in a struct.
+    Field(usize),
 }
 
 impl Source {
@@ -237,6 +241,16 @@ impl Source {
         (&s[skip..], self.nodes[i].start + skip)
     }
 
+    /// Structs: the form and the name.
+    pub fn structs(&self) -> impl Iterator<Item = (usize, &str)> {
+        let heads = self.top.iter().filter_map(|&i| Some((i, self.head(i).strip_prefix("struct:")?)));
+        heads.filter(|(_, n)| !n.is_empty())
+    }
+    /// The `type:field` words of a struct.
+    pub fn fields(&self, form: usize) -> impl Iterator<Item = usize> + '_ {
+        self.nodes[form].items[1..].iter().copied().filter(|&i| self.nodes[i].kind == Kind::Word)
+    }
+
     /// Functions the script defines or wants, in order.
     pub fn functions(&self) -> impl Iterator<Item = (usize, &str)> {
         self.top.iter().filter_map(|&i| self.function_name(i).map(|w| (i, self.name(w).0)))
@@ -315,6 +329,15 @@ impl Source {
             }
         }
         let word = self.str(i);
+        // `at:field`, and a struct as a type: `player:p`, `player[8]:team`, `type:player`.
+        let structure = |name: &str| self.structs().find(|(_, n)| *n == name.split('[').next().unwrap_or(name)).map(|(f, _)| f);
+        if let Some(field) = word.strip_prefix("at:") {
+            let mut all = self.structs().flat_map(|(f, _)| self.fields(f));
+            return all.find(|&f| self.name(f).0 == field).map(Def::Field);
+        }
+        if let Some(f) = word.strip_prefix("type:").or(word.strip_prefix("struct:")).and_then(structure) {
+            return Some(Def::Struct(f));
+        }
         let var = self.scope(node.end).into_iter().find(|&v| self.name(v).0 == word);
         let function = || self.functions().find(|(_, n)| *n == word).map(|(f, _)| Def::Fn(f));
         let is_call = node.up.is_some_and(|up| self.nodes[up].items.first() == Some(&i));
@@ -398,6 +421,8 @@ mod tests {
         let def = |at: usize| s.definition(s.at(at).unwrap()).map(|d| match d {
             Def::Var(i) => s.nodes[i].start,
             Def::Fn(i) => 1000 + s.nodes[i].start,
+            Def::Struct(i) => 2000 + s.nodes[i].start,
+            Def::Field(i) => 3000 + s.nodes[i].start,
         });
         let find = |what: &str, skip: usize| text.match_indices(what).nth(skip).unwrap().0;
         let (outer, inner) = (find("int8:a", 0), find("int8:a", 1));

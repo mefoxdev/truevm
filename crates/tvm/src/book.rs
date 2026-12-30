@@ -7,7 +7,7 @@ macro_rules! chapters {
     };
 }
 chapters!(
-    "introduction", "start", "types", "flow", "functions", "proofs", "contracts", "unproved", "arrays", "text", "host",
+    "introduction", "start", "types", "flow", "functions", "proofs", "contracts", "unproved", "arrays", "text", "structs", "host",
     "tools", "embedding", "embedding-go", "embedding-c", "embedding-rust", "embedding-other", "host-arrays", "safety",
     "reference", "errors",
 );
@@ -121,7 +121,7 @@ pub fn form(name: &str) -> Vec<(&'static str, String)> {
 
 /// The built-in forms, for completion. A colon at the end asks for a type.
 pub const FORMS: &[&str] = &[
-    "fn:", "extern", "let", "set", "if", "while", "for", "do", "at", "len", "slice", "type:", "check:", "clamp:", "wrap:",
+    "fn:", "extern", "struct:", "let", "set", "if", "while", "for", "do", "at", "at:", "len", "slice", "type:", "check:", "clamp:", "wrap:",
     "requires", "ensures", "invariant", "prove", "and", "or", "not", "+", "-", "*", "/", "%", "=", "!=", "<", "<=", ">", ">=",
 ];
 

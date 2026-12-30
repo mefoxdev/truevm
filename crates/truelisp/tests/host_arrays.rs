@@ -171,7 +171,7 @@ fn arrays_share_the_stack_limit() {
 fn nothing_survives_a_call() {
     const STACK: usize = 400;
     let any = Type::Int { lo: i64::MIN, hi: i64::MAX };
-    let func = |name: &str, params, nregs, code| Func { sig: Sig { name: name.into(), params, ret: any }, nregs, guard: None, code };
+    let func = |name: &str, params, nregs, code| Func { sig: Sig { name: name.into(), params, ret: any, structs: vec![] }, nregs, guard: None, code };
     let op = |code, a, b, c| Op::new(code, a, b, c);
     let array = Type::Array { of: Elem::Int { lo: i64::MIN, hi: i64::MAX }, len: None };
     let m = Module {

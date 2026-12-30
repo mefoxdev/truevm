@@ -82,13 +82,25 @@ func takeString(s *C.char) string {
 
 // Signature describes a function the way scripts write it: uint8:health int16.
 type Signature struct {
-	Name   string
-	Params []string
-	Result string
+	Name    string
+	Params  []string
+	Result  string
+	Structs []string // declarations of the structs that the types name
 }
 
 func (s Signature) String() string {
-	return strings.Join(append([]string{s.Result + ":" + s.Name}, s.Params...), " ")
+	words := append([]string{s.Result + ":" + s.Name}, s.Params...)
+	return strings.Join(append(words, s.Structs...), " ")
+}
+
+func declarations(text string) []string {
+	var out []string
+	for _, d := range strings.Split(text, "(struct:") {
+		if d = strings.TrimSpace(d); d != "" {
+			out = append(out, "(struct:"+d)
+		}
+	}
+	return out
 }
 
 // Module is compiled code. It cannot change, so any number of instances can be
@@ -143,9 +155,11 @@ func signatures(get func(C.size_t) *C.char) []Signature {
 		if p == nil {
 			return out
 		}
-		words := strings.Fields(takeString(p))
+		// The declarations of structs stand at the end and contain spaces.
+		text, structs, _ := strings.Cut(takeString(p), "(struct:")
+		words := strings.Fields(text)
 		colon := strings.LastIndexByte(words[0], ':')
-		out = append(out, Signature{Name: words[0][colon+1:], Params: words[1:], Result: words[0][:colon]})
+		out = append(out, Signature{Name: words[0][colon+1:], Params: words[1:], Result: words[0][:colon], Structs: declarations(structs)})
 	}
 }
 
@@ -392,6 +406,58 @@ func Array[T Element](s []T) Arg {
 		}
 	}
 	return a
+}
+
+// slots says how many int64 a Go struct takes, or panics if it cannot mirror a
+// struct of a script: all of its fields must be int64 or arrays that fill whole
+// 8-byte slots.
+func slots[T any]() int {
+	t := reflect.TypeFor[T]()
+	if t.Kind() != reflect.Struct || t.Size() == 0 {
+		panic(fmt.Sprintf("truevm: %v is not a struct with fields", t))
+	}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i).Type
+		number := f.Kind() == reflect.Int64
+		array := f.Kind() == reflect.Array && f.Size()%8 == 0
+		if array {
+			switch f.Elem().Kind() {
+			case reflect.Bool, reflect.Int8, reflect.Uint8, reflect.Int16, reflect.Uint16, reflect.Int32, reflect.Uint32, reflect.Int64:
+			default:
+				array = false
+			}
+		}
+		if !number && !array {
+			panic(fmt.Sprintf("truevm: %v.%s must be int64, or an array of numbers that takes a multiple of 8 bytes", t, t.Field(i).Name))
+		}
+	}
+	return int(t.Size() / 8)
+}
+
+// Structs lends structs to the script for one call, like Array. For a parameter
+// that takes a single struct pass one element. T mirrors the struct of the script
+// field by field: int64 for a number or a bool; for str[..n] an int64 with the
+// length and then a [n]byte, with n rounded up to 8.
+func Structs[T any](s []T) Arg {
+	a := Arg{kind: C.TVM_INT64_ARRAY, len: len(s) * slots[T]()}
+	if len(s) > 0 {
+		a.data = unsafe.Pointer(unsafe.SliceData(s))
+	}
+	return a
+}
+
+// StructsOf returns the structs in a value that a script has given to the host or
+// returned.
+func StructsOf[T any](v Value) []T {
+	n := slots[T]()
+	if v.kind != C.TVM_INT64_ARRAY || len(v.bytes)%(n*8) != 0 {
+		return nil
+	}
+	out := make([]T, len(v.bytes)/(n*8))
+	if len(out) > 0 {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(&out[0])), len(v.bytes)), v.bytes)
+	}
+	return out
 }
 
 // Text passes a copy of s to a parameter that takes str or uint8[].

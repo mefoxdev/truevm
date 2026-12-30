@@ -116,14 +116,22 @@ fn check_lisp(b: &Block) {
         })
         .unwrap();
     }
-    let main = m.funcs.iter().find(|f| f.sig.name == "main").map(|f| f.sig.ret);
+    let main = m.funcs.iter().find(|f| f.sig.name == "main").map(|f| f.sig.clone());
     let mut vm = Instance::new(m, host, Limits::default()).unwrap();
-    let ran = main.map(|ret| (vm.call("main", &[]), ret));
+    let ran = main.map(|sig| (vm.call("main", &[]), sig));
     if let [want] = note("=> ")[..] {
-        let (v, ret) = ran.clone().unwrap_or_else(|| panic!("{at}: nothing to run"));
+        let (v, sig) = ran.clone().unwrap_or_else(|| panic!("{at}: nothing to run"));
         let v = v.unwrap();
-        let v = if matches!(ret, Type::Array { .. }) { array(&vm) } else { v.to_string() };
-        assert_eq!(format!("{v} : {}", Ty::from_vm(ret)), want, "{at}");
+        let v = match sig.ret {
+            Type::Array { .. } => array(&vm),
+            Type::Struct { id, .. } => {
+                let st = &sig.structs[id as usize];
+                let slots: Vec<i64> = vm.result().iter().collect();
+                slots.chunks(st.slots()).map(|s| st.show(s)).collect::<Vec<_>>().join(" ")
+            }
+            _ => v.to_string(),
+        };
+        assert_eq!(format!("{v} : {}", Ty::of(&sig, sig.ret)), want, "{at}");
     } else if let [want] = note("остановка: ")[..] {
         let trap = ran.clone().unwrap().0.unwrap_err().to_string();
         assert!(trap.contains(want), "{at}: {trap}");
@@ -190,8 +198,8 @@ fn array(vm: &Instance) -> String {
 }
 
 fn show(s: &Sig) -> String {
-    let params: Vec<_> = s.params.iter().map(|&t| Ty::from_vm(t).to_string()).collect();
-    format!("({}) -> {}", params.join(", "), Ty::from_vm(s.ret))
+    let params: Vec<_> = s.params.iter().map(|&t| Ty::of(s, t).to_string()).collect();
+    format!("({}) -> {}", params.join(", "), Ty::of(s, s.ret))
 }
 
 #[test]
@@ -278,7 +286,7 @@ fn error_messages_are_current() {
 /// Modules survive a round trip, so the book's `build` and `run` agree.
 #[test]
 fn examples_run_from_bytecode() {
-    for f in ["add", "mod", "contracts", "arrays", "text"] {
+    for f in ["add", "mod", "contracts", "arrays", "text", "structs"] {
         let src = fs::read_to_string(format!("{ROOT}/examples/{f}.tl")).unwrap();
         let m = truelisp::compile(&src).unwrap();
         assert_eq!(Module::decode(&m.encode()).unwrap(), m);

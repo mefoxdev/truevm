@@ -1,6 +1,7 @@
-use crate::arena::{assign, same, Arena};
+use crate::arena::{assign, same, set_text, text, Arena};
 use crate::bytecode::{ArrayRef, Code, Elem, Module, Op, Sig, Type};
 use crate::lend::{check_out, copy_in, copy_out, Arg, Value, View};
+use crate::record::{Count, Struct, SLOT};
 use crate::verify::{verify, VerifyError};
 use std::fmt;
 
@@ -18,7 +19,7 @@ pub enum Trap {
     WrongArgCount { expected: usize, got: usize },
     /// The host passed a number for an array, or the other way round, or an array
     /// of a different length. `got` is the length, None for a number.
-    WrongArg { position: usize, expected: Type, got: Option<usize> },
+    WrongArg { position: usize, expected: String, got: Option<usize> },
     Host(String),
 }
 
@@ -114,7 +115,7 @@ impl Host {
         f: impl FnMut(&[i64]) -> Result<i64, String> + 'static,
     ) -> Result<(), String> {
         let sig: Sig = sig.parse()?;
-        if sig.params.iter().any(|t| matches!(t, Type::Array { .. })) {
+        if sig.params.iter().any(|t| matches!(t, Type::Array { .. } | Type::Struct { .. })) {
             return Err(format!("{} takes an array, so it needs a function that can read one", sig.name));
         }
         self.push(sig, HostFn::Numbers(Box::new(f)))
@@ -255,9 +256,31 @@ impl Instance {
         // What the first registers will hold. Arrays go below the first frame.
         let mut regs = Vec::with_capacity(args.len());
         for (i, (arg, &expected)) in args.iter().zip(&f.sig.params).enumerate() {
-            let wrong = |got| Err(Trap::WrongArg { position: i + 1, expected, got });
+            let wrong = |got| Err(Trap::WrongArg { position: i + 1, expected: f.sig.type_name(expected), got });
             regs.push(match (arg, expected) {
-                (Arg::Number(_), Type::Array { .. }) => return wrong(None),
+                (Arg::Number(_), Type::Array { .. } | Type::Struct { .. }) => return wrong(None),
+                (Arg::Array(a), Type::Struct { id, count }) => {
+                    let st = &f.sig.structs[id as usize];
+                    let n = a.length();
+                    let right = match count {
+                        Count::One => n == st.slots(),
+                        Count::Exactly(k) => n == st.slots().saturating_mul(k as usize),
+                        Count::Any => n.is_multiple_of(st.slots()),
+                    };
+                    if !right {
+                        return wrong(Some(n));
+                    }
+                    let n = u32::try_from(n).ok().filter(|&n| n <= ArrayRef::MAX_LEN).ok_or(Trap::StackOverflow)?;
+                    let copy = ArrayRef::layout(SLOT, n).at(self.top);
+                    if copy.slots() > self.stack.len() - self.top {
+                        return Err(Trap::StackOverflow);
+                    }
+                    let from = self.top;
+                    self.top += copy.slots();
+                    copy_in(&**a, SLOT, copy, &mut self.stack)?;
+                    check_structs(st, &mut self.stack[from..self.top])?;
+                    copy.0
+                }
                 (&Arg::Number(v), t) => {
                     check_all(&[t], &[v])?;
                     v
@@ -287,6 +310,7 @@ impl Instance {
         }
         let mut v = self.run(id, &regs, base)?;
         let mut array = None;
+        let id_of = id;
         match ret {
             Type::Nil => v = 0,
             Type::Array { of, len } => {
@@ -294,6 +318,13 @@ impl Instance {
                 let view = View::new(v, of, len, &self.stack)?;
                 self.result.extend(view.iter());
                 v = view.len() as i64;
+            }
+            Type::Struct { id, count } => {
+                array = Some(SLOT);
+                let st = &self.module.funcs[id_of].sig.structs[id as usize];
+                let view = View::structs(v, st, count, &self.stack)?;
+                self.result.extend(view.iter());
+                v = (view.len() / st.slots()) as i64;
             }
             _ => check_all(&[ret], &[v])?,
         }
@@ -304,9 +335,23 @@ impl Instance {
             .zip(&regs)
             .filter_map(|((arg, &t), &r)| match (arg, t) {
                 (Arg::Array(a), Type::Array { of, .. }) => Some((a, of, ArrayRef(r))),
+                (Arg::Array(a), Type::Struct { .. }) => Some((a, SLOT, ArrayRef(r))),
                 _ => None,
             })
             .collect();
+        // Hand-made bytecode may have put anything into the fields.
+        let sig = &self.module.funcs[id].sig;
+        let damaged = sig.params.iter().zip(&regs).find_map(|(t, &r)| match t {
+            Type::Struct { id, .. } => {
+                let slots = &mut self.stack[ArrayRef(r).first()..ArrayRef(r).end()];
+                check_structs(&sig.structs[*id as usize], slots).err()
+            }
+            _ => None,
+        });
+        if let Some(trap) = damaged {
+            self.result.clear();
+            return Err(trap);
+        }
         if let Err(trap) = lent.iter().try_for_each(|(a, of, copy)| check_out(&***a, *of, *copy, &self.stack)) {
             self.result.clear();
             return Err(trap);
@@ -471,7 +516,7 @@ impl Instance {
                         }
                         HostFn::Values(f) => {
                             burn!(elements(&sig.params, args));
-                            f(&tri!(values(&sig.params, args, stack)))
+                            f(&tri!(values(sig, args, stack)))
                         }
                     };
                     let v = tri!(answer.map_err(Trap::Host));
@@ -515,8 +560,34 @@ impl Instance {
                 Code::Len => r!(op.a) = ArrayRef(r!(op.b)).len(),
                 Code::Copy => {
                     let (to, from) = (ArrayRef(r!(op.a)), ArrayRef(r!(op.b)));
-                    burn!(from.len());
+                    burn!(to.len());
                     tri!(assign(stack, from, to, floor, self.top));
+                }
+                Code::Get => {
+                    r!(op.a) = match ArrayRef(r!(op.b)).load(stack, op.c as i64) {
+                        Some(v) => v,
+                        None => tri!(Err(Trap::OutOfRange { value: op.c as i64 })),
+                    };
+                }
+                Code::Put => {
+                    let v = r!(op.c);
+                    if ArrayRef(r!(op.a)).store(&mut stack[floor..self.top], floor, op.b as i64, v).is_none() {
+                        tri!(Err(Trap::OutOfRange { value: op.b as i64 }));
+                    }
+                }
+                Code::Inner | Code::Text => {
+                    let (of, field) = (ArrayRef(r!(op.b)), ArrayRef(m.consts[op.c as usize]));
+                    let found = if op.code == Code::Inner { of.inner(field, 0) } else { text(stack, of, field) };
+                    r!(op.a) = match found {
+                        Some(a) => a.0,
+                        None => tri!(Err(Trap::OutOfRange { value: field.len() })),
+                    };
+                }
+                Code::SetText => {
+                    let (to, from) = (ArrayRef(r!(op.a)), ArrayRef(r!(op.b)));
+                    let field = ArrayRef(m.consts[op.c as usize]);
+                    burn!(field.len());
+                    tri!(set_text(stack, to, field, from, floor, self.top));
                 }
                 Code::Slice => {
                     let (from, to) = (r!(op.c), stack[fp + op.c as usize + 1]);
@@ -572,16 +643,21 @@ fn check_all(types: &[Type], values: &[i64]) -> Result<(), Trap> {
 
 /// How many elements the arrays among the arguments have.
 fn elements(types: &[Type], args: &[i64]) -> i64 {
-    let arrays = types.iter().zip(args).filter(|(t, _)| matches!(t, Type::Array { .. }));
+    let arrays = types.iter().zip(args).filter(|(t, _)| matches!(t, Type::Array { .. } | Type::Struct { .. }));
     arrays.map(|(_, &r)| ArrayRef(r).len()).sum()
 }
 
 /// Arguments for a host function, checked against its signature.
 #[inline(never)]
-fn values<'a>(types: &[Type], args: &[i64], stack: &'a [i64]) -> Result<Vec<Value<'a>>, Trap> {
+fn values<'a>(sig: &Sig, args: &[i64], stack: &'a [i64]) -> Result<Vec<Value<'a>>, Trap> {
     let value = |(&t, &v): (&Type, &i64)| match t {
         Type::Array { of, len } => View::new(v, of, len, stack).map(Value::Array),
+        Type::Struct { id, count } => View::structs(v, &sig.structs[id as usize], count, stack).map(Value::Array),
         _ => check_all(&[t], &[v]).map(|_| Value::Number(v)),
     };
-    types.iter().zip(args).map(value).collect()
+    sig.params.iter().zip(args).map(value).collect()
+}
+
+fn check_structs(st: &Struct, slots: &mut [i64]) -> Result<(), Trap> {
+    slots.chunks_exact_mut(st.slots()).try_for_each(|one| st.check(one)).map_err(|value| Trap::OutOfRange { value })
 }

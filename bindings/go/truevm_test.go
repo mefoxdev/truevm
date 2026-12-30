@@ -320,3 +320,53 @@ func BenchmarkShow(b *testing.B) {
 		b.Fatal(err)
 	}
 }
+
+type pet struct {
+	Age     int64
+	NameLen int64
+	Name    [8]byte
+	Marks   [4]uint16
+}
+
+func TestStructs(t *testing.T) {
+	const decl = "(struct:pet uint8:age str[..5]:name uint16[3]:marks)"
+	var seen []pet
+	src := decl + `(extern nil:see pet[]:all)
+		(fn:grow pet:p (set (at:age p) (clamp:uint8 (+ (at:age p) 1))) (set (at:name p) "yz") (set (at (at:marks p) 2) 9))
+		(fn:older pet[]:all (see all) (if (> (len all) 1) (at all 1) (type:pet 0 "" (type:uint16[] 1 2 3))))`
+	host := Host{"nil:see pet[] " + decl: func(a []Value) (int64, error) { seen = StructsOf[pet](a[0]); return 0, nil }}
+	vm := instance(t, src, host, Limits{})
+	pets := []pet{{Age: 3, NameLen: 5, Name: [8]byte{'a', 'b', 'c', 'd', 'e', 'X'}, Marks: [4]uint16{1, 2, 3, 77}}, {Age: 9}}
+	if _, err := vm.CallWith("grow", Structs(pets[:1])); err != nil {
+		t.Fatal(err)
+	}
+	want := pet{Age: 4, NameLen: 2, Name: [8]byte{'y', 'z'}, Marks: [4]uint16{1, 2, 9}}
+	if pets[0] != want {
+		t.Fatal(pets[0])
+	}
+	if n, err := vm.CallWith("older", Structs(pets)); n != 1 || err != nil || !slices.Equal(seen, pets) || StructsOf[pet](vm.Result())[0] != pets[1] {
+		t.Fatal(n, err, seen, vm.Result())
+	}
+	_, err := vm.CallWith("grow", Structs(pets))
+	wantKind(t, err, BadArgument, "argument 1 must be pet, but it is an array of 8")
+	pets[1].Age = 256
+	_, err = vm.CallWith("older", Structs(pets))
+	wantKind(t, err, OutOfRange, "256")
+
+	m, err := Compile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if s := m.Exports()[0]; s.String() != "nil:grow pet "+decl || s.Params[0] != "pet" {
+		t.Fatal(s)
+	}
+	_, err = m.New(Host{"nil:see pet[] (struct:pet uint8:age)": func([]Value) (int64, error) { return 0, nil }}, Limits{})
+	wantKind(t, err, LinkError, "uint16[3]:marks")
+	defer func() {
+		if p, _ := recover().(string); !strings.Contains(p, "Small must be int64") {
+			t.Fatal(p)
+		}
+	}()
+	Structs([]struct{ Small int32 }{{1}})
+}

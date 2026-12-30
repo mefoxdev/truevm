@@ -84,6 +84,8 @@ typedef int32_t (*TvmHostFn)(void *user, const int64_t *args, size_t nargs, int6
 TvmHost *tvm_host_new(void);
 
 /* `sig` is what the script writes in `extern`: "uint8:health int16:id".
+ * If a type is a struct, its declaration follows, exactly as in the script:
+ * "nil:save player:p (struct:player str[..16]:name uint16:coins)".
  * `user` is passed to `fn` as is and must outlive the instance. */
 TvmStatus tvm_host_grant(TvmHost *host, const char *sig, TvmHostFn fn, void *user, char **err);
 
@@ -101,6 +103,13 @@ typedef enum TvmKind {
     TVM_INT64_ARRAY = 8
 } TvmKind;
 
+/* A struct of the script, or an array of them, is a TVM_INT64_ARRAY of its slots, so
+ * a C struct can mirror it (on little-endian machines):
+ *   a number or a bool   int64_t
+ *   str[..n]             int64_t with the length, then char[n], n rounded up to 8
+ *   T[n]                 its elements, rounded up to 8 bytes; types smaller than a
+ *                        byte are packed: a bool[n] has 1 bit for each
+ * `len` is the size in 8-byte slots. Every field is checked against its type. */
 typedef struct TvmArg {
     int32_t kind;   /* TvmKind */
     int64_t number; /* for TVM_NUMBER */

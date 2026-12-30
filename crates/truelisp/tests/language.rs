@@ -159,7 +159,7 @@ fn host_access_is_explicit_and_typed() {
     let evil = Module {
         hosts: m.hosts.clone(),
         funcs: vec![Func {
-            sig: Sig { name: "f".into(), params: vec![], ret: Type::Nil },
+            sig: Sig { name: "f".into(), params: vec![], ret: Type::Nil, structs: vec![] },
             nregs: 1,
             guard: None,
             code: vec![Op::ldi(0, 5000), Op::new(Code::Host, 0, 0, 0), Op::new(Code::Ret, 0, 0, 0)],

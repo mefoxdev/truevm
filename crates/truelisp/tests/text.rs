@@ -348,7 +348,7 @@ fn hand_made_bytecode_is_held_to_the_rules() {
     let small: Sig = "nil:tell int[0..5][] bool[2]".parse().unwrap();
     let op = Op::new;
     let func = |name: &str, code: Vec<Op>| Func {
-        sig: Sig { name: name.into(), params: vec![any; 3], ret: any }, nregs: 6, guard: None, code,
+        sig: Sig { name: name.into(), params: vec![any; 3], ret: any, structs: vec![] }, nregs: 6, guard: None, code,
     };
     let ret = op(Code::Ret, 0, 0, 0);
     let m = Module {
